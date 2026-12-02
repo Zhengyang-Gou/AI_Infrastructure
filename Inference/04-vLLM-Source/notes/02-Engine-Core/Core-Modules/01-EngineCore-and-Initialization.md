@@ -1,89 +1,34 @@
 # 01 · EngineCore 与初始化
 
-**这一篇看核心执行之前，需要把哪些组件和资源准备好。** 先创建执行器和缓存资源，再建立能够使用这些资源的调度器，最后选好执行一轮时调用的方法。
+## 1. 核心问题与设计动机
 
-## 1. 职责与边界
+LLM 推理启动面临一个硬依赖：调度器必须在启动时知道确切的 KV Cache 块容量与块大小，而可用 KV 显存只有等模型权重落卡、并实测出前向激活峰值后才能确定。同时，模型编译、CUDA Graph 预热和常驻对象分配开销巨大，必须一次做完并与运行期热路径彻底隔离。
 
-`EngineCore` 接收 `VllmConfig` 和已经选定的 Executor 类，创建长期复用的核心组件。一条请求进入后，可以使用这套组件执行很多轮；不同生成调用也能复用同一个核心。
+本篇以 `VllmConfig` 和 `executor_class` 为输入，止于就绪的 `EngineCore` 实例与各组件依赖装配；容量计算公式、显存探测细节与多批在途实现分属 04、05、09。
 
-```text
-EngineCore.__init__
-    → 创建 model_executor
-    → 准备 KV Cache 配置并初始化执行侧缓存
-    → 创建 structured_output_manager 与 scheduler
-    → 准备 batch_queue 等状态
-    → 选择 step_fn
-```
+## 2. 核心数据结构与源码入口
 
-本篇只读核心的创建顺序和接口调用。缓存容量规则归 04，实际模型/权重/KV 张量初始化归 05；不沿调用进入下游实现。
-
-## 2. 源码定位与关键对象
-
-源码路径以 `04-vLLM-Source/vllm/` 为起点，代码块行号对应本地快照。
-
-| 文件 | 类 | 关注内容 |
+| 文件 | 核心类 / 方法 | 职责 |
 | --- | --- | --- |
-| [vllm/v1/engine/core.py](../../../vllm/vllm/v1/engine/core.py) | EngineCore | __init__、_initialize_kv_caches |
-| [vllm/v1/executor/abstract.py](../../../vllm/vllm/v1/executor/abstract.py) | Executor | 执行器初始化、缓存配置与执行接口 |
+| [core.py](../../../vllm/vllm/v1/engine/core.py) | `EngineCore.__init__`、`_initialize_kv_caches` | 编排组件创建顺序、缓存初始化与热路径绑定 |
+| [abstract.py](../../../vllm/vllm/v1/executor/abstract.py) | `Executor` | 抽象执行器构造、显存探测、KV 初始化与模型预热接口 |
 
-| 属性或数据 | 在核心里做什么 |
+| 核心属性 | 职责 |
 | --- | --- |
-| model_executor | 联系 Worker，组织模型执行并取得结果 |
-| kv_cache_config | 提供给 Scheduler 的缓存布局与容量配置 |
-| scheduler | 保存请求，组织本轮计划，更新执行结果 |
-| structured_output_manager | 为结构化输出请求管理约束，普通文本主线先认识其位置 |
-| batch_queue | 保存已下发批次的 Future 和调度计划，允许多批次在途 |
-| step_fn | 指向本次配置选中的执行方法 |
+| `model_executor` | 持有并驱动底层 Worker，负责模型加载、缓存绑定与前向执行 |
+| `kv_cache_config` | 缓存分组与物理块数蓝图，由探测结果生成并注入调度器 |
+| `scheduler` | 管理所有请求生命周期、调度配额与结果写回（类由配置动态解析） |
+| `structured_output_manager` | 维护结构化输出的语法后端与异步编译任务 |
+| `batch_queue` | 多批在途缓冲队列（`max_concurrent_batches > 1` 时启用） |
+| `step_fn` | 启动时静态绑定的单步执行方法引用（`step` 或 `step_with_batch_queue`） |
+| `request_block_hasher` | 开启前缀缓存或 KV connector 时预构建的块哈希函数 |
+| `aborts_queue` | 跨线程取消快速通道，承接模型执行期间到达的取消 ID |
 
-`KVCacheConfig` 描述资源布局；实际的 GPU KV 张量由执行侧准备，调度侧的 `KVCacheManager` 则管理块的使用。它们通过配置和块信息协作。
+## 3. 主干机制与关键代码
 
-## 3. 实现分析
+### 3.1 必须先完成显存探测与执行侧缓存初始化，才能实例化 Scheduler
 
-### 3.1 创建执行器，进入执行资源的初始化
-
-```python
-# 文件：vllm/v1/engine/core.py
-# 类：EngineCore
-# 函数：__init__
-# 源码范围：L131–L135（连续节选）
-# Setup Model.
-self.model_executor = executor_class(vllm_config)
-self._pooler_config_logged = False
-if executor_fail_callback is not None:
-    self.model_executor.register_failure_callback(executor_fail_callback)
-```
-
-`executor_class` 是传进来的类，调用它就会执行构造过程。返回的实例保存在 `self.model_executor`，供缓存准备和每轮执行复用。
-
-这次构造调用返回已初始化的执行器。Worker 与模型加载属于该接口的内部工作，本篇不继续进入。
-
-### 3.2 先确定缓存资源，再创建调度器
-
-```python
-# 文件：vllm/v1/engine/core.py
-# 类：EngineCore
-# 函数：__init__
-# 源码范围：L142–L147（连续节选）
-# Setup KV Caches and update CacheConfig after profiling.
-kv_cache_config = self._initialize_kv_caches(vllm_config)
-self.structured_output_manager = StructuredOutputManager(vllm_config)
-
-# Setup scheduler.
-Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
-```
-
-`_initialize_kv_caches()` 的主要路线是：
-
-```text
-向 Executor 取得模型的 KV Cache 需求
-    → 确定可用于缓存的显存
-    → 生成各 Worker 的缓存配置
-    → 汇总调度侧的缓存配置
-    → 初始化执行侧缓存，并编译或预热模型
-    → 返回给 Scheduler 使用的 KVCacheConfig
-```
-
-执行侧初始化与预热的调用位置如下：
+`EngineCore.__init__` 先构造 `model_executor` 加载模型，随后调用 `_initialize_kv_caches()` 依次执行：收集各层 `KVCacheSpec` → 探测可用显存 → 生成各 Worker 与调度侧的 `KVCacheConfig`（若触发 auto-fit 缩短 `max_model_len`，同步回传所有 Worker）→ 让执行器分配物理 KV 张量并编译/预热模型。拿到确切块数与 `block_size` 后，才动态解析调度器类并实例化 `self.scheduler`。
 
 ```python
 # 文件：vllm/v1/engine/core.py
@@ -96,8 +41,6 @@ self.model_executor.initialize_from_config(kv_cache_configs)
 if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
     self.model_executor.compile_or_warm_up_model()
 ```
-
-缓存准备会根据结果更新配置中的块数等信息。随后创建调度器：
 
 ```python
 # 文件：vllm/v1/engine/core.py
@@ -115,56 +58,54 @@ self.scheduler: SchedulerInterface = Scheduler(
 )
 ```
 
-这里的局部名称 `Scheduler` 来自配置选择，不一定固定为某一个调度器实现。核心把缓存配置等依赖交给它，让它能够在资源约束下安排请求。
+### 3.2 用方法引用静态绑定执行策略，并在启动末尾冻结 Python 堆对象
 
-### 3.3 选择每轮实际调用的方法
+根据 `vllm_config.max_concurrent_batches` 决定是否创建 `batch_queue` 后，初始化阶段一次性把 `self.step_fn` 指向 `self.step` 或 `self.step_with_batch_queue`，让外层驱动循环零分支调用。紧接着创建 `aborts_queue`，并在构造收尾调用 `freeze_gc_heap()` 与 `enable_envs_cache()`，把启动期产生的数万个常驻对象移出 Python 垃圾回收扫描范围，同时缓存环境变量读取结果。
 
 ```python
 # 文件：vllm/v1/engine/core.py
 # 类：EngineCore
 # 函数：__init__
-# 源码范围：L231–L236（连续节选）
+# 源码范围：L231–L242（连续节选）
 self.step_fn = (
     self.step if self.batch_queue is None else self.step_with_batch_queue
 )
 self.async_scheduling = vllm_config.scheduler_config.async_scheduling
 
 self.aborts_queue = queue.Queue[list[str]]()
+
+self._idle_state_callbacks: list[Callable] = []
+
+# Mark the startup heap as static so that it's ignored by GC.
+# Reduces pause times of oldest generation collections.
+freeze_gc_heap()
 ```
 
-`self.step` 在这里没有括号，表示保存方法引用；调用 `self.step_fn()` 时才执行选中的方法。
+## 4. 容易误解的点
 
-| 条件 | step_fn 指向 | 作用 |
-| --- | --- | --- |
-| 没有 batch_queue | step | 顺序组织一轮调度、执行、结果更新 |
-| 存在 batch_queue | step_with_batch_queue | 使用优化步骤；内部配对与收取规则归 09 |
+- **`KVCacheConfig` 不是物理显存本身**：它只是布局与容量描述；物理 KV 张量在 `initialize_from_config` 里由执行侧分配，调度侧据此初始化逻辑块池。
+- **初始化期间核心会主动修正不兼容的调度策略**：遇到无 KV Cache 的编码器模型或含 `non_causal` 注意力层时，核心会在建调度器前强制关闭 `enable_chunked_prefill` 与 `enable_prefix_caching`，防止破坏注意力语义。
+- **`step_fn` 绑定与是否跨进程正交**：`step` vs `step_with_batch_queue` 取决于是否允许多个批次在途，而同进程/多进程取决于客户端通信模式，二者互不绑定。
+- **`freeze_gc_heap()` 必须与 `shutdown()` 配对解冻**：常驻对象被冻结后不参与 GC，因此进程内销毁引擎（如单测）时 `shutdown()` 必须显式调用 `gc.unfreeze()`，否则权重与缓存引用无法回收会导致显存泄漏。
 
-固定主线没有 batch queue，step_fn 指向 step。优化路径的启用规则与多批在途实现归 09；本篇只确认核心保存了哪个方法引用。客户端是否跨进程是独立的通信选择。
+## 5. 性能视角与自测
 
-`aborts_queue` 保存等待核心处理的取消 ID。它用于衔接消息接收与执行结果更新，见 [完成、取消与清理](05-Completion-and-Abort.md)。
+- **为什么“先探测显存、后建 Scheduler”决定显存利用率上限**：推理激活峰值取决于模型结构、`max_num_batched_tokens` 与编译图开销，无法仅靠静态公式精确估算。先实测剩余显存并一次切分出固定块池，能让调度器在零 OOM 风险下吃满显存，避免运行期动态扩缩容引发显存碎片和分配器停顿。
+- **为什么编译预热、GC 冻结与环境变量缓存在启动收尾一起做**：`compile_or_warm_up_model()` 消除首请求冷启动（JIT 编译、CUDA Graph 捕获、内存池热身）；`freeze_gc_heap()` 避免运行中 Python 老年代 GC 周期性扫描大量权重元数据造成数十毫秒 STW 尾延迟抖动；`enable_envs_cache()` 消除热路径里频繁读 `os.environ` 的开销。
+- **为 09 异步调度与多批流水埋下的演进伏笔**：`batch_queue`、`step_fn` 与 `async_scheduling` 都在启动时静态落位，确保高并发/流水线并行场景下能够无缝切换执行策略而不引入额外分支损耗。
 
-## 4. 用一次初始化串起对象关系
+**自测思考：**
+1. 如果把 `Scheduler` 的构造提前到 `_initialize_kv_caches()` 之前，会在哪些配置字段和运行时约束上出现不可解的矛盾？
+2. 为什么在线推理中 Python 的老年代 GC 会直接表现为 TPOT 毛刺，而 `freeze_gc_heap()` 能缓解它？
+3. `compile_or_warm_up_model()` 为什么必须放在 `initialize_from_config()`（KV 张量就绪）之后？
 
-假设创建一个普通文本模型的核心：
+<details>
+<summary>参考答案</summary>
 
-```text
-创建 Executor，组织 Worker 与模型加载
-    ↓
-根据模型需求和显存情况准备 KV Cache
-    ↓
-让 Worker 初始化缓存，完成编译或预热
-    ↓
-Scheduler 得到缓存配置，建立请求管理与调度能力
-    ↓
-选好 step_fn，核心可以接收请求并执行
-```
+1. **块容量、最大长度与特性开关都未敲定**：`_initialize_kv_caches()` 之后才能得到实测算出的 `num_gpu_blocks` 和 `KVCacheConfig`（块池无法提前初始化）；若触发 auto-fit，还会收缩 `max_model_len`；此外，对无 KV Cache 或含 `non_causal` 注意力层的模型，核心也在探测规格后主动关闭 `enable_chunked_prefill` 与 `enable_prefix_caching`。提前构造 `Scheduler` 会全部拿到无效或过期约束。
+2. **GC 扫描常驻对象造成主循环 STW 停顿**：Python 的 Generation 2（老年代）GC 会遍历全部存活容器对象；引擎启动期会创建数万个长期存活的配置、模型元数据与词表对象，周期性扫描会阻塞核心进程主线程数毫秒至数十毫秒，直接拉长当前 Decode 步的 TPOT。`freeze_gc_heap()` 将启动堆移出 GC 追踪集合，使运行期 GC 只扫描短命请求对象，大幅压低停顿时长。
+3. **预热与图捕获依赖已绑定的物理 KV 地址**：`compile_or_warm_up_model()` 中的算子预热、`_dummy_run()` 和 CUDA Graph 捕获都要实际运行 Attention 路径并固定 KV 张量的显存地址；若物理 KV 尚未通过 `initialize_from_config()` 分配并绑定，前向与图捕获均无法执行。
 
-请求 A 到来后使用这些资源；A 结束后请求 B 也能继续复用。请求各自的状态在接收时创建，核心组件在初始化时准备。
-
-## 5. 阅读检查
-
-- 为什么要先准备缓存资源，再创建 Scheduler？
-- `self.step_fn = self.step` 与 `self.step_fn()` 分别做什么？
-- Executor、缓存配置与 KVCacheManager 分别承担什么职责？
+</details>
 
 [章节目录](../README.md) · [整体框架](../Overview.md) · [下一篇：Request 与请求接收](02-Request-and-Admission.md)

@@ -39,7 +39,7 @@
 | [00 · Overview](00-Overview.md) | 模块关系、启动与运行主线 | 源码、算法、数字推演 | 已完成 |
 | [01 · Inference Entry](01-Inference-Entry/README.md) | 离线入口、输入转换与校验、请求 ID、输出状态、解码与停止字符串 | 客户端内部、核心循环、调度、采样算法 | 正文 6 篇 |
 | [02 · Engine Core](02-Engine-Core/README.md) | 核心接收、初始化顺序、同步 step、客户端与进程循环、取消转交 | Request 进度、调度判停、KV 算法、执行器内部、批次重叠 | 正文 5 篇 |
-| [03 · Scheduler](03-Scheduler/README.md) | Request 与队列、预算与接纳、抢占选择、结果更新、核心判停与请求退场 | 块池、张量准备、文本停止字符串、异步占位算法 | Overview + 部分正文 2 篇 |
+| [03 · Scheduler](03-Scheduler/README.md) | Request 与队列、预算与接纳、抢占选择、结果更新、核心判停与请求退场 | 块池、张量准备、文本停止字符串、异步占位算法 | Overview + 正文 5 篇 |
 | [04 · KV Cache Management](04-KV-Cache-Management/README.md) | 缓存布局与容量规则、块池、引用计数、前缀复用、淘汰与实际回收 | 抢占谁、GPU 张量初始化过程、slot_mapping 构造、kernel | Overview + 正文 5 篇 |
 | [05 · Model and Weight Loading](05-Model-and-Weight-Loading/README.md) | 模型构造、权重加载、显存探测、KV 张量初始化、基础预热 | 运行期间块管理、逐轮输入准备、图捕获与重放 | Overview + 正文 5 篇 |
 | [06 · Model Execution](06-Model-Execution/README.md) | Executor/Worker 执行调用、执行侧请求状态、张量准备、block table 与 slot_mapping、前向和采样交接 | 调度策略、块池、kernel、采样算法、加载流程 | 边界页 |

@@ -1,40 +1,26 @@
 # 03 · 权重映射与后处理
 
-## 1. 职责与边界
+## 1. 核心问题与设计动机
 
-输入是 `(checkpoint_name, tensor)` 参数流和已构造的模型；输出是写入目标参数、完成必要格式处理的模型。本篇解释名称路由、融合片段与参数拷贝，不展开 TP 切分或前向 kernel。
+Hugging Face Checkpoint 为了训练通用性，通常把 `q_proj`、`k_proj`、`v_proj` 存成三个独立张量，把 FFN 的 `gate_proj`、`up_proj` 存成两个独立张量。但在推理时，如果按原样分别执行 3 次和 2 次小矩阵乘，不仅多出大量 CUDA Kernel Launch 开销，还迫使同一份输入激活反复从 HBM 读取多遍。
 
-下面选择本地 Qwen2 实现作为具体例子。其他模型可覆盖 load_weights、WeightsMapper 或单参数 weight_loader，不能把本篇的名称表套用到所有模型。
+vLLM 在模型定义中将其合并为 `qkv_proj` 和 `gate_up_proj`，并在装载期通过 `WeightsMapper` + `AutoWeightsLoader` 把分散的源张量精准写入融合参数的对应区域，随后经 `process_weights_after_loading()` 一次性完成量化/算子所需的离线格式重排。本篇以本地 `Qwen2Model` 为例，止于参数写入与后处理完成；TP 跨卡切分归 10。
 
-## 2. 源码定位与职责
+## 2. 核心数据结构与源码入口
 
-| 文件 | 重点 |
-| --- | --- |
-| [models/qwen2.py](../../../vllm/vllm/model_executor/models/qwen2.py) | Qwen2Model.hf_to_vllm_mapper、load_weights |
-| [models/utils.py](../../../vllm/vllm/model_executor/models/utils.py) | WeightsMapper、AutoWeightsLoader |
-| [layers/linear.py](../../../vllm/vllm/model_executor/layers/linear.py) | QKVParallelLinear.load_weights 的参数加载路由 |
-| [model_loader/weight_utils.py](../../../vllm/vllm/model_executor/model_loader/weight_utils.py) | default_weight_loader |
-| [model_loader/utils.py](../../../vllm/vllm/model_executor/model_loader/utils.py) | process_weights_after_loading |
+| 文件 | 类 / 函数 | 职责 |
+| --- | --- | --- |
+| [models/qwen2.py](../../../vllm/vllm/model_executor/models/qwen2.py) | `Qwen2Model.hf_to_vllm_mapper`、`load_weights` | 声明 QKV/GateUp 融合映射并交给通用加载器 |
+| [models/utils.py](../../../vllm/vllm/model_executor/models/utils.py) | `WeightsMapper`、`AutoWeightsLoader` | 改写参数名、附加 `shard_id` 并按模块树递归路由 |
+| [layers/linear.py](../../../vllm/vllm/model_executor/layers/linear.py) | `QKVParallelLinear.load_weights` | 读取 `shard_id` 并调用专用 `param.weight_loader` |
+| [model_loader/weight_utils.py](../../../vllm/vllm/model_executor/model_loader/weight_utils.py) | `default_weight_loader` | 普通单参数的严格形状检查与 `copy_` 写入 |
+| [model_loader/utils.py](../../../vllm/vllm/model_executor/model_loader/utils.py) | `process_weights_after_loading` | 装载后遍历模块触发量化/Attention 离线重排 hook |
 
-checkpoint 名称、模型参数路径、融合片段 shard_id 分别承担不同角色。这里的 q/k/v shard_id 标识融合参数的片段，不等于 GPU rank。
+## 3. 主干机制与关键代码
 
-## 3. 实现分析
+### 3.1 `WeightsMapper` 改写目标路径，并把融合片段身份 `shard_id` 附着在张量上
 
-### 3.1 模块树路由后，进入模型自己的映射
-
-外层 AutoWeightsLoader 按名称前缀遍历模型子模块；子模块可提供自己的 load_weights。Qwen2Model 明确传入自己的 mapper：
-
-```python
-# 文件：vllm/model_executor/models/qwen2.py
-# 类：Qwen2Model
-# 函数：load_weights
-# 源码范围：L436–L438（连续节选）
-def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-    loader = AutoWeightsLoader(self)
-    return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-```
-
-该类的融合映射为：
+`Qwen2Model` 只需声明 `orig_to_new_stacked` 映射表并交给 `AutoWeightsLoader`；`WeightsMapper.apply()` 在流式遍历时重命名路径，并将 `shard_id`（`"q"`/`"k"`/`"v"` 或 `0`/`1`）动态挂到 `data.shard_id` 上随张量向下游传递：
 
 ```python
 # 文件：vllm/model_executor/models/qwen2.py
@@ -52,10 +38,6 @@ hf_to_vllm_mapper = WeightsMapper(
     }
 )
 ```
-
-三条 checkpoint 投影权重汇入 qkv_proj，gate/up 汇入 gate_up_proj。映射只改变目标名字并附加片段身份，不在这里运行投影计算。
-
-### 3.2 片段身份随 tensor 传递
 
 ```python
 # 文件：vllm/model_executor/models/utils.py
@@ -75,9 +57,9 @@ def apply(
         yield out_name, data
 ```
 
-AutoWeightsLoader 再按映射后的路径找到模块或参数。QKVParallelLinear.load_weights 读取 tensor 上的 shard_id，并调用 param.weight_loader；该参数加载器知道如何写入对应的融合区域。
+### 3.2 模块级路由与参数级 `weight_loader` 分层协作，严查形状防静默错位
 
-单参数未定义自有加载器时使用默认回退：
+`AutoWeightsLoader` 沿模块树下钻：遇到 `QKVParallelLinear` 等复合层走其专用 `load_weights()`（按 `shard_id` 计算偏移写入融合大张量的局部切片）；普通参数则回退到 `_load_param()` → `default_weight_loader()`，严格断言 `param.size() == loaded_weight.size()` 后执行原地 `copy_`：
 
 ```python
 # 文件：vllm/model_executor/models/utils.py
@@ -91,10 +73,6 @@ logger.debug("Loaded weight %s with shape %s", weight_qualname, param.shape)
 
 yield weight_qualname
 ```
-
-这是普通参数回退，不应绕过 QKV 模块的专用 load_weights 路线，直接把完整 q_proj 张量复制到整个 qkv_proj 参数。
-
-### 3.3 默认拷贝仍需检查形状
 
 ```python
 # 文件：vllm/model_executor/model_loader/weight_utils.py
@@ -122,33 +100,44 @@ def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> N
         raise
 ```
 
-普通张量要求形状一致，再 copy_ 到参数数据；标量单独处理。融合、量化或切分参数可使用专用加载器。形状不匹配是定位映射/配置错误的信号，不应通过无条件 reshape 掩盖。
+### 3.3 `process_weights_after_loading` 在交付前一次性完成离线格式重排
 
-### 3.4 装载后仍有格式处理
+权重全部 `copy_` 完毕后，`BaseModelLoader` 调用 `process_weights_after_loading()` 遍历所有子模块，触发各层 `quant_method`（如 Marlin W4A16 权重交错打包、FP8 scale 预处理、cuBLASLt 转置布局）及 Attention/模型级后处理 hook，使权重直接处于对应 GPU Kernel 的最优访存形态。
 
-BaseModelLoader 在 load_weights 后调用 process_weights_after_loading。后者遍历模块，调用量化方法、Attention 等模块提供的后处理接口，并可调用模型级 hook。
-
-其作用可能包括重排、打包或初始化所需的缓存格式；非量化主线也不能简单将“文件拷贝完成”视为所有后处理都可省略。具体算子布局和 kernel 算法到模块 hook 接口为止，本篇不展开。
-
-## 4. 手工推演：一条 q_proj 权重
+## 4. 避坑点与一条 `q_proj` 的装载路径
 
 ```text
 checkpoint：model.layers.0.self_attn.q_proj.weight
-    → 外层加载器进入 model 子模块，交出剩余路径
-    → Qwen2Model mapper：.q_proj → .qkv_proj，shard_id="q"
-    → 模块树进入 layers.0.self_attn.qkv_proj
-    → QKV 模块调用 param.weight_loader(..., "q")
-    → 写入融合参数的 Q 区域
+  → AutoWeightsLoader 进入 model 子模块
+  → Qwen2Model.hf_to_vllm_mapper：重命名为 .qkv_proj.weight，并附加 data.shard_id = "q"
+  → 模块树路由至 layers.0.self_attn.qkv_proj（QKVParallelLinear）
+  → 调用 param.weight_loader(param, data, "q")，精准写入融合大张量的 Q 切片区域
 ```
 
-K、V 权重随后分别写入各自区域；名称路由和参数装载不产生用户 token。若 tied embedding 允许跳过 lm_head 的独立装载，属于模型显式声明的规则，不是所有缺失参数都可忽略。
+**容易误解的点：**
+- **`shard_id` ≠ TP rank**：`"q"`/`"k"`/`"v"` 标识融合张量内部的逻辑投影分片，在单卡 `TP=1` 下同样生效；多卡并行切分由参数加载器在切片内再按 rank 截取。
+- **普通回退 `default_weight_loader` 不能替代融合加载器**：绕过 `QKVParallelLinear` 直接把单个 `q_proj` 拷给 `qkv_proj` 会直接触发形状断言失败。
+- **权重拷贝完 ≠ 可以直接前向**：非量化路径下某些后端或 Attention 层也可能依赖 `process_weights_after_loading` 完成布局准备或视图初始化，不能省略。
+- **缺失权重并非一律报错或一律跳过**：如 tied embedding 共享 `embed_tokens` 与 `lm_head` 时，跳过规则必须由模型显式声明。
 
-## 5. 设计原因与自测
+## 5. 性能视角与自测
 
-- 为什么 checkpoint 的 q_proj 名称不必等于模型 Parameter 名称？
-- q/k/v shard_id 与 TP rank 有什么区别？
-- 为什么模块级 load_weights 与单参数 weight_loader 都存在？
-- 为什么后处理必须发生在装载后、资源交付前？
-- 普通参数拷贝和 QKV 融合装载能否交换使用？
+- **QKV 与 Gate+Up 融合是 Decode 阶段最直接的算子提速手段**：Decode 阶段 `batch_size` 较小、受 HBM 显存带宽主导；把 3 次 Q/K/V 线性投影合并为 1 次 `qkv_proj` GEMM，把 Gate+Up 合并为 1 次 `gate_up_proj` GEMM，不仅将每层线性 Kernel Launch 从 7 次压到 4 次（32 层立省近百次 Launch），更让同一输入隐藏状态只需从 HBM 读取 1 遍，同时增大矩阵维度 $N$ 显著提高 Tensor Core 利用率。
+- **启动期离线重排（`process_weights_after_loading`）换取运行期零布局成本**：高性能量化 Kernel（如 Marlin W4A16、Cutlass FP8）对权重的内存排布有严格硬件对齐要求；在装载期一次性重排完，此后成千上万轮 Decode 前向零转换开销。
+- **严格形状断言是低成本正确性防线**：在 `copy_` 前校验尺寸而不是静默 `reshape`，能在新模型适配或 GQA 头数配置错配时第一时间暴露问题，避免模型吐出隐蔽乱码。
 
-[章节目录](../README.md) · [本章概览](../Overview.md)
+**自测思考：**
+1. 从 GPU 访存带宽和 Kernel Launch 两个维度解释：为什么 vLLM 要费劲在加载时把 `q_proj`/`k_proj`/`v_proj` 融合成一个 `qkv_proj`？
+2. `q`/`k`/`v` 的 `shard_id` 和 Tensor Parallel 的 `tp_rank` 分别解决什么维度的问题？
+3. 为什么量化权重的布局重排（如 Marlin 格式转换）必须放在 `process_weights_after_loading()` 里，而不是在每次前向计算时动态做？
+
+<details>
+<summary>参考答案</summary>
+
+1. **减少 2/3 Kernel Launch 并把同一份输入激活的 HBM 读取从 3 遍降为 1 遍**：Decode 阶段单步 `batch_size` 较小、极度受 HBM 带宽与 CPU 下发延迟制约。将 3 次独立小矩阵乘合并成 1 次 `qkv_proj` GEMM，不仅每层立省 2 次 Kernel Launch（32 层即省 64 次），而且共享输入 `hidden_states` 只需从 HBM 读入片上 SRAM 一次即可同时算出 Q/K/V，更大的输出维度 $N$ 也能更充分地填满 GPU SM 与 Tensor Core。
+2. **逻辑投影分区 vs 跨卡物理切分**：`shard_id`（`"q"`/`"k"`/`"v"`）解决的是“单份融合大参数内部，这段源张量应写入 Q、K 还是 V 哪一段逻辑切片”，在单卡 `TP=1` 下同样必需；`tp_rank` 解决的是“多卡张量并行时，每张卡各自只截取该逻辑切片中的哪一部分列/行”。两者正交叠加。
+3. **一次启动重排换取线上数百万步前向零开销**：Marlin W4A16、Cutlass FP8 等高性能算子要求权重按特定 warp tile 交错排布或预先合并 scale，布局重排本身需要全量读写权重显存，代价极高。放在 `process_weights_after_loading()` 中一次性离线完成，后续运行期每一轮 Decode 都能直接以最优内存 coalescing 形态上 Tensor Core 计算。
+
+</details>
+
+[章节目录](../README.md) · [上一篇：权重文件与加载流程](02-Weight-Files-and-Loading.md) · [下一篇：显存探测与 KV 张量初始化](04-Memory-Profiling-and-KV-Initialization.md)

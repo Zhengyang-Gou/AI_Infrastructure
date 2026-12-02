@@ -1,103 +1,30 @@
 # 05 · LLMEngine 与核心边界
 
-本篇将前面几篇连接起来：请求经校验后，如何注册输出状态并交给核心；核心返回结果后，入口又如何推进输出处理。
+## 1. 核心问题与设计动机
 
-## 1. 职责与边界
+入口侧已将渲染、校验、输出解码和核心通信拆成独立组件，必须有一个协调层守住三条关键不变量：多进程下核心可能微秒级返回首轮输出，因此入口状态必须先于核心提交完成登记；输出侧命中停止字符串时核心并不知情，必须立刻把取消指令回传核心；外部按外部 ID 发起取消时，入口状态与核心执行必须协同收尾。
 
-**本篇负责：** LLMEngine 的组件组装、输入处理/状态登记/提交的调用顺序、取输出与取消转交。
+`LLMEngine` 正是串联入口三件套与 `EngineCoreClient` 的总控边界。本篇承接 `add_request`/`step`/`abort_request` 调用，止于 `EngineCoreClient` 接口契约；客户端内部通信与后台进程循环归属第 02 章，输出解码实现归第 06 篇。
 
-**终点：** 调用到 processor/client 接口为止；内部 ID 算法归第 04 篇，输出状态与解码实现归第 06 篇，客户端内部归 02 章。
+## 2. 核心数据结构与源码入口
 
-`LLMEngine` 是入口侧的协调组件，持有 renderer、输入处理器、输出处理器和核心客户端。
-
-```text
-add_request：输入校验与构造 → 内部 ID → 注册输出状态 → 提交核心
-
-step：取得核心输出 → 处理输出 → 反馈取消 → 返回用户侧结果
-```
-
-这里的 `self.engine_core` 实际上是 `EngineCoreClient` 的某个实现对象。它的名字不能被直接理解为“当前进程中的 EngineCore 实例”；核心可以位于后台进程。
-
-## 2. 源码定位与关键数据
-
-| 文件 | 类 | 重点函数或结构 |
+| 文件 | 类 / 方法 | 职责 |
 | --- | --- | --- |
-| [v1/engine/llm_engine.py](../../../vllm/vllm/v1/engine/llm_engine.py) | `LLMEngine` | `__init__`、`add_request`、`step`、`has_unfinished_requests`、`abort_request` |
-| [v1/engine/core_client.py](../../../vllm/vllm/v1/engine/core_client.py) | `EngineCoreClient` | 提交、取输出和取消的接口契约；不展开工厂 |
-| [v1/engine/__init__.py](../../../vllm/vllm/v1/engine/__init__.py) | `EngineCoreRequest`、`EngineCoreOutput`、`EngineCoreOutputs` | 跨边界的请求、单请求增量结果与结果批次 |
-| [v1/engine/parallel_sampling.py](../../../vllm/vllm/v1/engine/parallel_sampling.py) | `ParentRequest` | `n>1` 时的子请求与结果聚合 |
+| [llm_engine.py](../../../vllm/vllm/v1/engine/llm_engine.py) | `LLMEngine` | `__init__`、`add_request`、`step`、`has_unfinished_requests`、`abort_request` |
+| [core_client.py](../../../vllm/vllm/v1/engine/core_client.py) | `EngineCoreClient` | 隔离同进程/多进程核心通信的三接口契约 |
+| [parallel_sampling.py](../../../vllm/vllm/v1/engine/parallel_sampling.py) | `ParentRequest` | `n > 1` 多候选请求的子请求扇出与结果聚合 |
 
-| 数据 | 生产方与消费方 |
-| --- | --- |
-| `EngineCoreRequest` | InputProcessor 构造，经客户端交给核心 |
-| `RequestState` | OutputProcessor 在提交前建立，供多轮输出处理复用 |
-| `EngineCoreOutput` | 核心产生的一条请求增量，通常带内部 ID、新 Token 与结束信息 |
-| `EngineCoreOutputs` | 客户端取得的一批核心输出，还包含时间戳和统计等信息 |
-| `OutputProcessorOutput` | 包含用户结果列表及需要向核心取消的内部 ID |
-| `RequestOutput` | 入口返回给用户的对象，使用外部请求 ID |
+| `EngineCoreClient` 契约 | 输入 | 入口获得的语义保证 |
+| --- | --- | --- |
+| `add_request` | `EngineCoreRequest` | 请求已投递给核心，后续增量通过 `get_output` 回收 |
+| `get_output` | 无 | 取回一批 `EngineCoreOutputs`（可能含多条请求增量，也可能暂无用户输出） |
+| `abort_requests` | 内部请求 ID 列表 | 通知核心中止对应请求并释放计算/KV 资源 |
 
-## 3. 实现分析
+## 3. 主干机制与关键代码
 
-### 3.1 初始化时组装入口侧组件
+### 3.1 提交请求必须严守“分配内部 ID → 登记 RequestState → 投递核心”顺序
 
-```python
-# 文件：vllm/v1/engine/llm_engine.py
-# 类：LLMEngine
-# 函数：__init__
-# 源码范围：L91–L113（连续节选）
-self.renderer = renderer = renderer_from_config(self.vllm_config)
-
-# Convert EngineInput --> EngineCoreRequest.
-self.input_processor = InputProcessor(self.vllm_config, renderer)
-
-# Converts EngineCoreOutputs --> RequestOutput.
-self.output_processor = OutputProcessor(
-    renderer.tokenizer,
-    log_stats=self.log_stats,
-    stream_interval=self.vllm_config.scheduler_config.stream_interval,
-    tracing_enabled=tracing_endpoint is not None,
-)
-
-# EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)
-self.engine_core = EngineCoreClient.make_client(
-    multiprocess_mode=multiprocess_mode,
-    asyncio_mode=False,
-    vllm_config=vllm_config,
-    executor_class=executor_class,
-    log_stats=self.log_stats,
-)
-
-self.logger_manager: StatLoggerManager | None = None
-```
-
-renderer 与输入处理器共享配置；输出处理器使用对应 tokenizer；客户端根据执行模式建立核心边界。`LLM` 随后复用这里创建的部分组件引用。
-
-### 3.2 add_request 调用输入处理
-
-普通 `EngineInput` 路径中的关键调用是：
-
-```python
-# 文件：vllm/v1/engine/llm_engine.py
-# 类：LLMEngine
-# 函数：add_request
-# 源码范围：L250–L261（连续节选）
-request = self.input_processor.process_inputs(
-    request_id,
-    prompt,
-    params,
-    supported_tasks=self.get_supported_tasks(),
-    arrival_time=arrival_time,
-    lora_request=lora_request,
-    tokenization_kwargs=tokenization_kwargs,
-    trace_headers=trace_headers,
-    priority=priority,
-)
-prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
-```
-
-`InputProcessor` 构造执行请求，同时 `extract_prompt_components` 提取可用原文，供输出状态保存。直接传入 `EngineCoreRequest` 的兼容分支仍存在，但这不是本章主线。
-
-### 3.3 先注册输出状态，再提交
+`LLMEngine.__init__` 依次装配 `renderer`、`InputProcessor`、`OutputProcessor` 与 `self.engine_core`（即 `EngineCoreClient` 实例）。进入 `add_request()` 后，经 `process_inputs()` 构造请求并提取 `prompt_text`，随即调用 `assign_request_id()` 拿到内部 ID，并切换到克隆补全后的 `request.params`。之后**先向 `output_processor` 登记 `RequestState`，再调用 `self.engine_core.add_request()`**；若 `n > 1`，则通过 `ParentRequest` 扇出 `n` 条子请求，每条同样严守“先登记、后提交”。
 
 ```python
 # 文件：vllm/v1/engine/llm_engine.py
@@ -121,91 +48,32 @@ if n == 1:
     return req_id
 ```
 
-这段顺序很关键：
+### 3.2 入口 step 串联“取核心增量 → 入口解码 → 立即回传停止串取消”
 
-1. 调用 processor 的静态方法，保留外部 ID 并生成内部 ID。
-2. 使用请求中已经克隆和补全的参数，而非继续使用原始参数对象。
-3. 为请求建立输出状态，记录输入、解码器和输出模式等上下文。
-4. 将请求交给客户端，进入核心执行。
-
-核心返回的是增量信息，输出侧需要先有状态才能解释这些信息。即使后台执行很快，注册与提交之间的顺序也保持一致。
-
-`add_request` 返回内部 ID，供入口提交过程记录和取消；最终用户结果会恢复外部 ID。`n>1` 的分支则通过 `ParentRequest` 拆出子请求，逐个注册并提交，输出时再合并回一条输入请求的候选列表。
-
-### 3.4 step 组织输出处理与取消反馈
+`LLMEngine.step()` 先从 `self.engine_core.get_output()` 拿到一批 `EngineCoreOutputs`，交给 `output_processor.process_outputs()` 完成解码、停止字符串判断与结果组装；紧接着**立即把输出侧触发早停的 `processed_outputs.reqs_to_abort` 通过 `abort_requests()` 发回核心**，最后记录统计并返回 `request_outputs`。
 
 ```python
 # 文件：vllm/v1/engine/llm_engine.py
 # 类：LLMEngine
 # 函数：step
-# 源码范围：L296–L334（连续节选）
-def step(self) -> list[RequestOutput | PoolingRequestOutput]:
-    if self.should_execute_dummy_batch:
-        self.should_execute_dummy_batch = False
-        self.engine_core.execute_dummy_batch()
-        return []
+# 源码范围：L307–L318（连续节选）
+with record_function_or_nullcontext("llm_engine step: process_outputs"):
+    iteration_stats = IterationStats() if self.log_stats else None
+    processed_outputs = self.output_processor.process_outputs(
+        outputs.outputs,
+        engine_core_timestamp=outputs.timestamp,
+        iteration_stats=iteration_stats,
+    )
+    self.output_processor.update_scheduler_stats(outputs.scheduler_stats)
 
-    # 1) Get EngineCoreOutput from the EngineCore.
-    with record_function_or_nullcontext("llm_engine step: get_output"):
-        outputs = self.engine_core.get_output()
-
-    # 2) Process EngineCoreOutputs.
-    with record_function_or_nullcontext("llm_engine step: process_outputs"):
-        iteration_stats = IterationStats() if self.log_stats else None
-        processed_outputs = self.output_processor.process_outputs(
-            outputs.outputs,
-            engine_core_timestamp=outputs.timestamp,
-            iteration_stats=iteration_stats,
-        )
-        self.output_processor.update_scheduler_stats(outputs.scheduler_stats)
-
-    # 3) Abort any reqs that finished due to stop strings.
-    with record_function_or_nullcontext("llm_engine step: abort_requests"):
-        self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
-
-    # 4) Record stats
-    with record_function_or_nullcontext("llm_engine step: record_stats"):
-        if (
-            self.logger_manager is not None
-            and outputs.scheduler_stats is not None
-            and len(outputs.outputs) > 0
-        ):
-            self.logger_manager.record(
-                scheduler_stats=outputs.scheduler_stats,
-                iteration_stats=iteration_stats,
-                mm_cache_stats=self.renderer.stat_mm_cache(),
-            )
-            self.do_log_stats_with_interval()
-
-    return processed_outputs.request_outputs
+# 3) Abort any reqs that finished due to stop strings.
+with record_function_or_nullcontext("llm_engine step: abort_requests"):
+    self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
 ```
 
-普通文本、无特殊数据并行空批次的主线可以读成：
+### 3.3 外部取消始终先清入口状态并翻译 ID，再通知核心释放资源
 
-```text
-get_output：取得 EngineCoreOutputs
-    → process_outputs：用请求状态处理每条增量
-    → abort_requests：取消输出侧已经判停的请求
-    → 返回 processed_outputs.request_outputs
-```
-
-一次 `LLMEngine.step` 是入口侧的一轮交互。它可能包含多个请求的结果，也可能没有用户可见结果，不与“某个请求生成一个 Token”严格一一对应。
-
-`has_unfinished_requests` 主要读取输出处理器的未完成状态，并结合数据并行相关执行状态判断是否继续。离线入口因此无需直接查看 Scheduler 的队列。
-
-### 3.5 客户端接口契约
-
-入口把 EngineCoreClient 当作提交与结果接口，不读取其内部队列或调用核心步骤。
-
-| 调用 | 输入 | 入口取得什么 |
-| --- | --- | --- |
-| add_request | EngineCoreRequest | 提交完成；后续结果通过 get_output 获取 |
-| get_output | 无 | 一批 EngineCoreOutputs，可能没有用户可见结果 |
-| abort_requests | 内部请求 ID 列表 | 向核心发出取消指令 |
-
-客户端选择、同进程调用和后台消息循环的实现唯一归属 02。本篇到这三个接口为止。
-
-### 3.6 取消也需要跨越输入输出两侧
+无论是用户主动取消还是离线提交异常回滚，`abort_request()` 均先调用 `output_processor.abort_requests(request_ids, internal)` 清理入口状态表并统一转换为内部 ID，再通过 `engine_core.abort_requests()` 转发给核心。
 
 ```python
 # 文件：vllm/v1/engine/llm_engine.py
@@ -219,32 +87,31 @@ def abort_request(self, request_ids: list[str], internal: bool = False) -> None:
     self.engine_core.abort_requests(request_ids)
 ```
 
-用户使用外部 ID 发起取消时，输出处理器先找到相应内部请求，清理入口状态并返回内部 ID，再由客户端通知核心。提交过程中回收已添加请求时，可以直接指定 `internal=True`。
+## 4. 容易误解的点
 
-入口输出状态清理与核心资源清理是协作的两个动作；核心如何移出请求、释放 KV 引用，继续由核心和缓存管理章节解释。
+- **`self.engine_core` 实际是 `EngineCoreClient` 而非 `EngineCore`**：不要被属性名误导为“核心一定在同进程同步执行”；底层究竟是直调还是 ZMQ 独立进程完全由客户端封装。
+- **`LLMEngine.step()` 与核心 `step()`、单请求生成 1 个 token 均无一一对应关系**：入口一次 `step()` 可能一次性消费多条请求的增量，也可能在 `FINAL_ONLY` 下返回空列表。
+- **`has_unfinished_requests()` 查询的是入口 `OutputProcessor` 而非核心调度器**：入口凭本地活跃 `RequestState` 数量判断是否继续循环，避免不必要的跨进程查询。
+- **初始化末尾主动调用 `reset_mm_cache()`（L141）**：用来清空启动预热阶段产生的 dummy 多模态缓存，避免无谓常驻内存。
 
-## 4. 手工推演：从提交到完成
+## 5. 性能视角与自测
 
-```text
-提交外部请求 "0"
-    → 构造 EngineCoreRequest
-    → 生成内部 ID，保留 external_req_id="0"
-    → 建立 request_states[内部 ID]
-    → 客户端提交核心
+- **以极简契约解耦入口与核心是高吞吐架构的分水岭**：`LLMEngine` 承接了所有重型 Python 状态（`RequestState`、词表解码、统计日志、`ParentRequest` 聚合），跨过 `EngineCoreClient` 边界的只有紧凑的 `EngineCoreRequest` 和整型 token 增量，既最小化跨进程 IPC 序列化开销，又把 CPU 编解码与核心 GPU 调度彻底隔离开。
+- **`n > 1` 扇出子请求天然享受前缀缓存复用**：核心根本不知道 `ParentRequest` 的存在——`LLMEngine` 把 `n > 1` 拆成 `n` 条共享相同 `prompt_token_ids` 的独立子请求交给核心，核心只需依靠通用的 Prefix Caching 即可自动共享 Prompt KV Cache，零额外复杂度。
+- **停止字符串异步回传取消的架构权衡**：因为核心不碰文本解码，停止字符串只能在 `LLMEngine.step()` 中发现再发 `ABORT` 回核心；在多进程模式下，核心可能已经提前多跑了 1～2 步 Decode 才收到中止消息——这是用极少量的尾部多算换取核心全程零分词开销的经典系统权衡。
 
-第一个 step：取得增量 Token
-    → 输出处理器累积，FINAL_ONLY 尚未产生用户结果
+**自测思考：**
+1. 如果把 `add_request()` 里 `output_processor.add_request` 和 `engine_core.add_request` 的两行顺序对调，在多进程模式下会发生什么竞态问题？
+2. 为什么 `LLMEngine.add_request()` 在 `assign_request_id` 之后要显式写 `params = request.params`，而不是继续使用入参 `params`？
+3. 在多进程模式下，入口命中停止字符串后发出的 `abort_requests` 为什么允许存在 1～2 步的延迟，它不会导致用户看到多余文本的原因是什么？
 
-后续 step：核心结束，或输出侧检测到停止字符串
-    → 构造 RequestOutput，恢复 request_id="0"
-    → 清理输出状态；必要时反馈核心取消
-    → 离线循环收集最终结果
-```
+<details>
+<summary>参考答案</summary>
 
-## 5. 设计原因与自测
+1. **首轮输出被静默丢弃**：多进程下 `engine_core.add_request` 发完消息后，后台核心可能极快完成首步并把增量塞回输出通道；若另一协程/线程恰好先消费了这批输出，而 `output_processor.request_states` 里还没登记该内部 ID，`process_outputs` 会误以为是已取消请求的迟到输出直接 `continue` 丢弃。
+2. **避免读到未补全的原始参数对象**：`InputProcessor.process_inputs()` 克隆了参数并补全了 `max_tokens`、EOS、停止 token 等执行字段，结果保存在 `request.params` 上；入参 `params` 仍是用户原始对象，继续使用它会丢失补全结果或受外部修改影响。
+3. **入口已即时清理状态并丢弃迟到增量**：入口检测到停止字符串的那一步，已经截断展示文本、返回带 `finished=True` 的 `RequestOutput` 并从 `request_states` 删除了该请求；之后核心即便多算了 1～2 步发回迟到 `EngineCoreOutput`，入口因查不到 `req_state` 会直接跳过，绝不会漏给用户。
 
-LLMEngine 将请求构造、输出状态与客户端组合成入口侧闭环。客户端隔离核心执行方式，输出处理器隔离增量结果的组织方式，使离线编排逻辑能复用这些能力。
-
-读完后应能解释：为什么状态注册放在核心提交之前？`self.engine_core` 是什么对象？get_output 的返回值为什么还不是用户结果？停止字符串为什么需要反馈取消？
+</details>
 
 [章节目录](../README.md) · [上一篇：InputProcessor 与请求构造](04-InputProcessor-and-EngineCoreRequest.md) · [下一篇：输出处理与文本还原](06-OutputProcessor-and-Detokenization.md)

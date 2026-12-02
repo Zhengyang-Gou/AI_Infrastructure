@@ -1,31 +1,33 @@
 # 04 · 显存探测与 KV 张量初始化
 
-## 1. 职责与边界
+## 1. 核心问题与设计动机
 
-本篇包含两个独立接口：先探测并交出可用于 KV 的字节预算，再消费外部交回的 KVCacheConfig 创建存储。中间怎样按 page 和分组计算块数属于 04 章，本篇不重复推导。
+模型加载完成后，GPU 上还剩多少显存可以划给 KV Cache？如果靠纸面公式“总显存 − 模型权重”粗算，一定会漏掉 PyTorch Caching Allocator 碎片、cuBLAS workspace、以及最坏上限（`max_num_batched_tokens`）前向时的瞬时激活峰值，导致服务一上高并发就 OOM；反之如果预留过于保守，又会白白浪费能换取并发吞吐的宝贵 KV 块。
 
-实际 GPU 张量分配和绑定在本篇；Attention 物理维度、排列顺序与 kernel 如何读写在 07。本篇只要求对应后端返回可使用的视图。
+vLLM 的做法是先跑一次上限规模的 dummy `profile_run()` 实测非 KV 显存与瞬时峰值余量，交出精确字节预算给 04 规划块数，再按交回的 `KVCacheConfig` 一次性静态分配 `int8` 字节缓冲并绑定给各 Attention 层。本篇止于 KV 物理存储绑定就绪；容量公式与块借还归 04，后端物理维度归 07。
 
-## 2. 源码定位与字段
+## 2. 核心数据结构与源码入口
 
-| 文件 | 重点 |
+| 文件 | 类 / 函数 | 职责 |
+| --- | --- | --- |
+| [worker/utils.py](../../../vllm/vllm/v1/worker/utils.py) | `request_memory`、`bind_kv_cache` | 计算整进程显存预算、将分配好的 KV 视图绑定到模型层与 Runner |
+| [gpu_worker.py](../../../vllm/vllm/v1/worker/gpu_worker.py) | `determine_available_memory`、`initialize_from_config` | 驱动显存探测计算 KV 字节预算、消费 `KVCacheConfig` |
+| [mem_utils.py](../../../vllm/vllm/utils/mem_utils.py) | `MemorySnapshot`、`memory_profiling` | 采集前后显存快照并核算真实消耗与瞬时峰值余量 |
+| [gpu_model_runner.py](../../../vllm/vllm/v1/worker/gpu_model_runner.py) | `profile_run`、`_allocate_kv_cache_tensors`、`initialize_kv_cache_tensors` | 跑上限规模 dummy 前向、分配底层 `int8` raw buffer 并重解释绑定 |
+
+| 关键口径字段 | 含义 |
 | --- | --- |
-| [worker/utils.py](../../../vllm/vllm/v1/worker/utils.py) | request_memory、bind_kv_cache |
-| [gpu_worker.py](../../../vllm/vllm/v1/worker/gpu_worker.py) | determine_available_memory、initialize_from_config |
-| [mem_utils.py](../../../vllm/vllm/utils/mem_utils.py) | MemorySnapshot、memory_profiling |
-| [gpu_model_runner.py](../../../vllm/vllm/v1/worker/gpu_model_runner.py) | profile_run、get_kv_cache_spec、initialize_kv_cache、initialize_kv_cache_tensors |
+| `requested_memory` | `ceil(total_memory × gpu_memory_utilization)`，整进程总显存预算上限 |
+| `total_consumed` | 初始空闲显存 − 探测后空闲显存（已包含模型权重与常驻框架分配） |
+| `transient_peak_headroom` | 探测期间 `torch_peak - torch_allocated`，代表瞬时激活峰值余量 |
+| `non_kv_cache_memory` | `total_consumed + transient_peak_headroom`，本地口径下的全部非 KV 成本 |
+| `available_kv_cache_memory_bytes` | 扣除 `non_kv_cache_memory` 与图捕获估算后，可交出的 KV 字节预算 |
 
-| 字段 | 含义 |
-| --- | --- |
-| init_snapshot | Worker 设备环境建立后的初始显存快照 |
-| requested_memory | 根据总显存和利用率确定的预算 |
-| model_memory_usage | 模型加载阶段记录的显存消耗；不等于最终全部非 KV 成本 |
-| non_kv_cache_memory | 本地探测口径下的非 KV 消耗与瞬时峰值余量 |
-| available_kv_cache_memory_bytes | 可交给外部容量规划的字节预算 |
+## 3. 主干机制与关键代码
 
-## 3. 实现分析
+### 3.1 `gpu_memory_utilization` 乘的是 GPU 总显存，空闲不足即启动拦截
 
-### 3.1 利用率乘的是总显存
+`request_memory()` 用总显存（而非当前剩余显存）乘以利用率确定预算，若当前空闲显存已低于该预算直接抛出 `ValueError` 快速失败：
 
 ```python
 # 文件：vllm/v1/worker/utils.py
@@ -55,9 +57,9 @@ def request_memory(init_snapshot: MemorySnapshot, cache_config: CacheConfig) -> 
     return requested_memory
 ```
 
-requested_memory 取总显存乘 gpu_memory_utilization 后向上取整；不是“当前空闲显存的 80%”。初始空闲显存不足该预算时会拒绝启动。
+### 3.2 `memory_profiling` 用上限 dummy 实测非 KV 峰值，避免重复扣减权重
 
-### 3.2 用 dummy 工作测量实际成本
+`determine_available_memory()` 在 `memory_profiling` 上下文里执行 `model_runner.profile_run()`（按 `max_num_batched_tokens` 上限跑一轮 dummy 前向并清理临时张量）。本地口径用 `total_consumed + transient_peak_headroom` 核算非 KV 显存，再从 `requested_memory` 中扣除它与 CUDA Graph 估算值：
 
 ```python
 # 文件：vllm/v1/worker/gpu_worker.py
@@ -72,10 +74,6 @@ with memory_profiling(
 ) as profile_result:
     self.model_runner.profile_run()
 ```
-
-profile_run 调用代表配置上限规模的 dummy 工作并覆盖所需的末端处理，然后同步和清理临时对象。该调用是探测，不是用户请求的一轮；内部输入与前向细节留在 06 的接口实现。
-
-本地 memory_profiling 的最终统计采用真实快照消耗加瞬时峰值余量：
 
 ```python
 # 文件：vllm/utils/mem_utils.py
@@ -94,10 +92,6 @@ result.transient_peak_headroom = (
 result.non_kv_cache_memory = result.total_consumed + result.transient_peak_headroom
 ```
 
-weights_memory、torch/non-torch 增量仍用于记录和诊断，但本地最终 non_kv_cache_memory 不能照抄旧式“再分别加一遍权重”的公式。total_consumed 已包括持续保留的分配，避免重复计数。
-
-固定 eager、普通文本场景不扣图捕获开销，Worker 使用：
-
 ```python
 # 文件：vllm/v1/worker/gpu_worker.py
 # 类：Worker
@@ -110,17 +104,9 @@ self.available_kv_cache_memory_bytes = (
 )
 ```
 
-函数返回端还考虑可能的多模态 IPC 预留；普通文本场景不展开该分支。显式 kv_cache_memory_bytes 则直接指定预算，跳过这套自动预算计算，但源码仍调用 profile_run；不能写成“显式预算后完全不跑模型”。
+### 3.3 按外部 `KVCacheConfig` 分配 `int8` 底层字节缓冲，重解释视图后绑定各层
 
-### 3.3 规格交出，配置交回
-
-GPUModelRunner.get_kv_cache_spec 从已登记的 Attention 模块取得各层规格；它只汇集需求。外部交回 KVCacheConfig 后，Worker 更新 num_gpu_blocks 并调用 model_runner.initialize_kv_cache。
-
-Runner 深拷贝配置、调用后端准备与元数据构造接口，再初始化 KV 张量。后端选择、物理维度和元数据结构到接口为止；本篇只追踪存储的分配与绑定。
-
-### 3.4 分配字节存储，再绑定可用视图
-
-通用分配分支按配置 size 分配 raw buffer，并将 shared_by 层名映射到存储：
+收到 04 规划好的 `KVCacheConfig` 后，`_allocate_kv_cache_tensors()` 按字节大小分配 `torch.int8` 连续内存（支持打包共享 backing buffer 或逐配置分配），经后端重解释为所需 dtype/shape 视图，最后通过 `bind_kv_cache()` 挂接到 Runner 与 `static_forward_context` 中的各 Attention 层：
 
 ```python
 # 文件：vllm/v1/worker/gpu_model_runner.py
@@ -147,10 +133,6 @@ for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         kv_cache_raw_tensors[layer_name] = tensor
 ```
 
-raw buffer 使用 int8 表示按字节计的底层存储，不表示 KV 计算 dtype 必然是 INT8。重解释后的 dtype/shape 由规格和后端约定决定。
-
-initialize_kv_cache_tensors 可选择统一跨层分配分支；上面的通用分支是实际存在的另一条路径，不能声称所有配置都逐层独立 torch.zeros。得到后端视图后调用：
-
 ```python
 # 文件：vllm/v1/worker/gpu_model_runner.py
 # 类：GPUModelRunner
@@ -168,27 +150,41 @@ bind_kv_cache(
 return kv_caches
 ```
 
-bind_kv_cache 将存储引用交给 Runner 和相应模型层。绑定是资源初始化，不是本次 token 的 KV 写入，也没有构造请求 block table。
+## 4. 避坑点与最小预算算例
 
-## 4. 最小预算推演
-
-以下是假设探测值，只验证本篇口径，不进行块容量计算：
+假设总显存 `20 GiB`、`gpu_memory_utilization=0.8`（eager 模式无图预算）：
 
 ```text
-总显存 20 GiB，gpu_memory_utilization=0.8 → requested_memory=16 GiB
-快照测得 total_consumed=7 GiB，瞬时峰值余量=1 GiB
-non_kv_cache_memory=7+1=8 GiB
-固定 eager 无图预算、无额外 IPC 预留 → 可交出的 KV 预算=16−8=8 GiB
+requested_memory = 20 × 0.8 = 16 GiB
+快照实测 total_consumed = 7 GiB，transient_peak_headroom = 1 GiB
+non_kv_cache_memory = 7 + 1 = 8 GiB（已含权重，不再重复扣减）
+可交出的 KV 预算 = 16 - 8 = 8 GiB
 ```
 
-接收外部 KVCacheConfig 时，本篇只按照 size 等配置创建张量，不重新用这个 8 GiB 推算块数。
+**容易误解的点：**
+- **绝不能再单独减去一遍 `weights_memory`**：`total_consumed` 已包含模型权重与所有常驻分配，`weights_memory` 在此处仅用于诊断日志。
+- **显式设置 `kv_cache_memory_bytes` 依然会跑 `profile_run()`**：它只是跳过自动字节预算推导，并非完全跳过启动期模型探测。
+- **`torch.int8` 分配 ≠ INT8 KV 计算**：`int8` 仅用于按字节精确申请原始连续显存，不代表计算精度。
+- **`bind_kv_cache` 只是静态绑定存储引用**：它不涉及具体 token 的 KV 写入，也不构造请求级 `block_table`。
 
-## 5. 设计原因与自测
+## 5. 性能视角与自测
 
-- gpu_memory_utilization 为什么不能直接等同于 KV 所占总显存比例？
-- 为什么减 non_kv_cache_memory 后不能再减一遍权重？
-- 指定 kv_cache_memory_bytes 后是否还会调用 profile_run？
-- raw int8 存储是否表示模型使用 INT8 KV 计算？
-- 字节预算、KVCacheConfig、实际 tensor 分别在哪道接口出现？
+- **上限实测法是线上高利用率不 OOM 的核心保障**：调大 `max_num_batched_tokens` 会直接推高 `profile_run` 的 `transient_peak_headroom`（激活峰值变大），从而相应压缩 KV 块数；理解这个反比关系，才能在压测调参时精准权衡“单步 Prefill 吞吐”与“最大并发 KV 容量”。
+- **为什么 `gpu_memory_utilization` 调到 0.90–0.95 对 Decode 吞吐收益极大**：模型权重与激活峰值是固定成本，多挤出来的每 1 GiB 显存几乎 100% 全部变成额外 KV 块，直接放大最大并发 batch size，把 Memory-bound 的 Decode 推向更高的算术强度。
+- **`int8` 字节级统一分配兼容混合架构与跨层打包**：用字节数组加视图切片取代逐层硬编码张量，既消除运行期 `cudaMalloc` 碎片，又天然支撑混合缓存（FullAttention + SlidingWindow / Mamba）或 NVFP4 等非对称打包布局。
 
-[章节目录](../README.md) · [本章概览](../Overview.md)
+**自测思考：**
+1. 为什么在 `determine_available_memory()` 中扣减 `non_kv_cache_memory` 后不能再减去 `weights_memory`？
+2. 如果把 `max_num_batched_tokens` 从 2048 调大到 16384，在显存不变的前提下，可用 KV 块数为什么通常会下降？
+3. 为什么 vLLM 在底层选择先分配 `dtype=torch.int8` 的连续 raw buffer，再由后端重解释为具体视图？
+
+<details>
+<summary>参考答案</summary>
+
+1. **否则会造成模型权重被双重扣减，严重少算 KV 容量**：`total_consumed = before_create.free_memory - after_profile.free_memory`，而 `before_create` 是在加载权重之前拍下的 `init_snapshot`，因此 `total_consumed`（进而 `non_kv_cache_memory`）已经天然包含了 GPU 上的全部模型权重与常驻框架显存。`weights_memory` 传入此处仅用于打印诊断信息。
+2. **上限规模 dummy 前向的瞬时激活峰值变大，挤占了 KV 字节预算**：`profile_run()` 会按照 `max_num_batched_tokens` 的上限 token 数跑一轮假前向；把上限从 2048 扩大到 16384，logits、MLP 中间激活和临时 workspace 的峰值显存（`transient_peak_headroom`）会成倍增长，导致 `non_kv_cache_memory` 变大、最终 `available_kv_cache_memory_bytes` 与可分出的 KV 块数相应下降。
+3. **以字节为最小粒度解耦“静态大块分配”与“后端物理布局”**：不同 Attention 后端与混合缓存架构（FullAttention、SlidingWindow、Mamba、NVFP4 打包量化）对 KV 张量的 dtype、shape 和对齐方式各不相同。先按规划好的精确字节数一次性申请 `torch.int8` 连续显存（支持跨层共享 backing buffer），再交给各后端零拷贝 `.view()` 成各自所需的 dtype/shape，既杜绝运行期显存碎片，又彻底隔离了分配器与算子布局细节。
+
+</details>
+
+[章节目录](../README.md) · [上一篇：权重映射与后处理](03-Weight-Mapping-and-Postprocessing.md) · [下一篇：基础预热与就绪检查](05-Eager-Warmup-and-Readiness.md)

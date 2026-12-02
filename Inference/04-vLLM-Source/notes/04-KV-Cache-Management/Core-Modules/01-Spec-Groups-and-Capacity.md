@@ -1,31 +1,30 @@
 # 01 · 规格、分组与容量
 
-## 1. 职责与边界
+## 1. 核心问题与设计动机
 
-输入是各层 KVCacheSpec 和可用于 KV 的字节预算；输出是 KVCacheConfig。本篇负责存储需求和容量规则，不探测 GPU 显存，也不创建 GPU 张量。
+不同模型架构的 KV 形态差异很大：GQA/MQA、K/V 不等宽（如 MLA）、FP8/FP4 KV 量化，乃至同时包含全注意力与滑窗注意力的混合模型。如果块池把“每层每块占多少字节”和“总共有多少可借块”写死成固定公式，每支持一种新架构都要大改调度与显存分配逻辑。
 
-page 在这里指**一层、一个缓存块**对应的字节量。缓存分组表示哪些层可以共用同一套请求块表，不表示它们共享相同的 K/V 数值。
+vLLM 通过 `KVCacheSpec → KVCacheGroupSpec → KVCacheConfig` 三层抽象将规格与容量解耦：各层上报自身 page 字节成本，兼容层聚合成同一分组共用一套逻辑块表，再按可用字节预算一次性折算出块池容量。本篇以各层 `KVCacheSpec` 与字节预算为输入，止于产出 `KVCacheConfig`；显存探测与物理张量分配归 05。
 
-## 2. 源码定位与配置
+## 2. 核心数据结构与源码入口
 
-| 文件 | 重点对象或函数 |
+| 文件 | 类 / 函数 | 职责 |
+| --- | --- | --- |
+| [kv_cache_interface.py](../../../vllm/vllm/v1/kv_cache_interface.py) | `FullAttentionSpec`、`KVCacheTensor`、`KVCacheGroupSpec`、`KVCacheConfig` | 描述单层 page 字节数、层分组与总存储规划 |
+| [kv_cache_utils.py](../../../vllm/vllm/v1/core/kv_cache_utils.py) | `get_kv_cache_groups`、`get_kv_cache_config_from_groups`、`get_num_blocks` | 合并兼容层分组、按预算计算 `num_blocks` 与生成配置 |
+
+| 关键字段 | 含义 |
 | --- | --- |
-| [kv_cache_interface.py](../../../vllm/vllm/v1/kv_cache_interface.py) | FullAttentionSpec、KVCacheTensor、KVCacheGroupSpec、KVCacheConfig |
-| [kv_cache_utils.py](../../../vllm/vllm/v1/core/kv_cache_utils.py) | get_kv_cache_groups、get_kv_cache_config_from_groups、get_num_blocks、generate_scheduler_kv_cache_config |
+| `block_size` | 单个缓存块覆盖的 token 数（主线默认 16） |
+| `page_size_bytes` | **单层、单个缓存块**占用的字节数（含量化 scale 或对齐成本） |
+| `num_blocks` | 共享块池的原始物理块 ID 容量（含 1 个保留的 `null_block`） |
+| `kv_cache_tensors` | 每段待分配存储的 `size` 与 `shared_by` 层名列表（仅描述，尚未分配 GPU 显存） |
 
-| 配置 | 作用 |
-| --- | --- |
-| block_size | 单个缓存块覆盖的 token 数 |
-| page_size_bytes | 每层每块占用字节，包含规格要求的填充等成本 |
-| num_blocks | 共享块池的块 ID 容量 |
-| kv_cache_tensors | 每个存储分配的 size、shared_by，特殊布局还含 offset/block_stride |
-| kv_cache_groups | 层名与对应的组规格 |
+## 3. 主干机制与关键代码
 
-## 3. 实现分析
+### 3.1 `real_page_size_bytes` 将架构与量化差异统一收敛为单层每块字节数
 
-### 3.1 每层 page 的成本
-
-FullAttentionSpec 的非量化分支允许 K/V 的 head size 不同：
+`FullAttentionSpec` 允许 K/V 维度不同（`head_size` 与 `head_size_v`），并针对 NVFP4、INT4 等量化模式把 packed 数据与 scale 成本直接计入 `last_dim`：
 
 ```python
 # 文件：vllm/v1/kv_cache_interface.py
@@ -50,19 +49,11 @@ def real_page_size_bytes(self) -> int:
     )
 ```
 
-因此普通 K/V 等宽、无量化、无额外 page padding 时：
+在普通 K/V 等宽、无量化场景下，每层每块成本简化为 `2 × block_size × num_kv_heads × head_size × dtype字节数`。
 
-```text
-每层每块字节 = 2 × block_size × num_kv_heads × head_size × dtype字节数
-```
+### 3.2 兼容层聚合成组，一个池中块 ID 横跨组内全部层
 
-这是规格公式，不是 Attention 张量的维度顺序。量化比例尺、对齐填充、MLA 和混合缓存需要使用各自 Spec 的实际 page_size_bytes，不能沿用上述简式。
-
-### 3.2 从分组得到配置
-
-get_kv_cache_groups 按规格建立兼容的组。本章主线是所有层相同的 FullAttentionSpec，形成一个组。get_kv_cache_config_from_groups 再从给定预算生成存储描述。
-
-普通等规格分支按每个池中块覆盖的层数扣除 page 成本，实际除法如下：
+`get_kv_cache_groups()` 将规格兼容的层归入同一个 `KVCacheGroupSpec`（普通纯全注意力模型全部 32 层落入单组）。`get_num_blocks()` 按“每层 page 大小 × 组内层数”整除可用字节预算，支持用 `num_gpu_blocks_override` 覆写，最后由 `get_kv_cache_config_from_groups()` 封装为 `KVCacheConfig`：
 
 ```python
 # 文件：vllm/v1/core/kv_cache_utils.py
@@ -73,10 +64,6 @@ num_blocks = int(available_memory // page_size // num_layers)
 num_blocks = max(num_blocks, 0)
 return may_override_num_blocks(vllm_config, num_blocks)
 ```
-
-其中 num_layers 在调用处使用 group_size。单个等规格分组时，它就是该组层数；多组共享存储池的情形不能直接用“全模型层数”替代。
-
-最终配置包含三项：
 
 ```python
 # 文件：vllm/v1/core/kv_cache_utils.py
@@ -90,36 +77,42 @@ return KVCacheConfig(
 )
 ```
 
-kv_cache_tensors 只描述要分配多少字节、绑定哪些层，此时还没有创建 GPU 张量。Worker 按此配置分配是 05 的接口职责。
+## 4. 避坑点与容量算例（32 层 / 16 GiB）
 
-### 3.3 各种容量值不能混为一谈
-
-- num_gpu_blocks_override 可覆盖按预算计算出的块数，覆盖后的存储量仍需实际容纳。
-- BlockPool 会取出一个 null block，普通请求能使用的块数通常为 num_blocks−1。
-- get_kv_cache_capacity 的报告还会考虑分组和 max_model_len；报告的名义容量不是对某个负载的并发保证。
-- 多 Worker 的配置协调与共同块数由 get_kv_cache_configs 完成；分布式拓扑不在本篇展开。generate_scheduler_kv_cache_config 使用已经统一好的配置创建调度侧视图。
-
-## 4. 手工推演：32 层与 8192 块
-
-以下是容量算例，不指定模型名称，也不参与调度案例 A。给定可用于 KV 的预算为 **16 GiB**，32 层，每层 8 个 KV heads，head size=128，FP16，每块 16 token：
+假设外部交来的 KV 可用预算为 **16 GiB**，模型 32 层、8 个 KV heads、`head_size=128`、FP16、`block_size=16`：
 
 | 项目 | 计算 | 结果 |
 | --- | --- | ---: |
-| 每层每块 | 2×16×8×128×2 | 65,536 B = 64 KiB |
-| 一个池中块 ID 覆盖全部 32 层 | 32×64 KiB | 2 MiB |
-| 原始块池容量 | 16 GiB / 2 MiB | 8192 块 |
-| 保留 null block 后 | 8192−1 | 8191 个可借块 |
-| 可借 token 槽上限 | 8191×16 | 131,056 |
+| 每层每块（page） | `2 × 16 × 8 × 128 × 2` | `64 KiB` |
+| 一个池块 ID 覆盖 32 层 | `32 × 64 KiB` | `2 MiB` |
+| 原始块池容量 `num_blocks` | `16 GiB / 2 MiB` | `8192` 块 |
+| 扣除 `null_block` 后可借块 | `8192 - 1` | `8191` 块 |
+| 理论最大并发 token 槽 | `8191 × 16` | `131,056` |
 
-这里的 8192 是池中 ID 数；不应再把请求的块数乘 32。16 GiB 已经是外部交来的 KV 预算，不能再减一遍模型权重。
+**容易误解的点：**
+- **缓存分组 ≠ 跨层共享相同 K/V 数值**：同组各层各自持有独立的物理存储，只是共用同一份逻辑块到物理块 ID 的索引表；请求块数不应再乘以层数。
+- **`num_blocks` ≠ 普通请求最大可借块数**：`BlockPool` 初始化会摘出 `block_id=0` 作为 `null_block` 占位，实际可借块为 `num_blocks - 1`。
+- **`real_page_size_bytes` 只算容量，不代表物理张量维度顺序**：Attention 后端实际的 K/V 维度排列由 07 决定。
+- **多分组共享池时 `num_layers` 不是全模型层数**：调用处传入的是组大小 `group_size`，混合架构不能直接套用单组简式。
 
-## 5. 设计原因与自测
+## 5. 性能视角与自测
 
-规格与实际分配分开，使容量规划只处理字节和布局，运行期间只处理块引用。
+- **GQA 与 KV 量化的容量乘数效应**：从公式直接可见，KV 容量与 `num_kv_heads × dtype_size` 成反比。将 MHA（32 KV heads）换成 GQA（8 KV heads）直接让可并发 token 槽暴涨 4×；再叠加 FP8 KV Cache，显存吞吐与最大并发 batch 再翻 2×，直接推高 Decode 吞吐上限。
+- **层分组将块表元数据开销压缩 $L$ 倍**：全模型 32～80 层只需维护一套块表和一次前缀查找，使每步 `schedule()` 与 `BlockTable` H2D 搬运开销与模型深度解耦。
+- **配置与分配分离支持多卡对齐**：先在所有 Worker 测出可用字节并交回统一协调（`get_kv_cache_configs` 取最小公共块数），再下发同一份 `KVCacheConfig` 分配张量，避免多卡因显存微小偏差导致块 ID 不一致。
 
-- 为什么使用 num_kv_heads，而不是 query heads？
-- 为什么 32 层只有一套请求逻辑块位置？
-- 8192 是请求可借块数还是原始池容量？
-- 给定预算变为 8 GiB，其他条件相同，原始块数是多少？
+**自测思考：**
+1. 为什么 `real_page_size_bytes` 使用 `num_kv_heads` 而不是 query heads，GQA 模型相比同参数量 MHA 模型对并发吞吐的收益从公式里如何体现？
+2. 为什么 32 层模型在单组下块池容量是 `8192`（每块对应 2 MiB），而不是把 32 层拆开变成 `8192 × 32` 个独立块？
+3. 如果将 `block_size` 从 16 扩大到 64，对块表长度、尾块内部碎片和前缀缓存命中粒度分别有什么影响？
 
-[章节目录](../README.md) · [本章概览](../Overview.md)
+<details>
+<summary>参考答案</summary>
+
+1. **KV Cache 只存储 Key 和 Value 投影，不存储 Query**：从公式 `block_size × num_kv_heads × (head_size + head_size_v) × dtype_size` 可见，每块字节成本与 `num_kv_heads` 成正比。相比 32 KV heads 的 MHA，采用 8 KV heads 的 GQA 直接将单块显存缩为 1/4，同等显存下可并发的 KV 槽数扩大 4×，同时 Decode 阶段读取 KV 的 HBM 带宽开销也降为 1/4，大幅推高最大并发与吞吐上限。
+2. **用单套逻辑块表统一映射组内全部 32 层，极大压缩元数据与查找成本**：同组 32 层的注意力结构与生命周期完全一致，它们在每个逻辑位置总是同时分配、同时命中、同时释放。把 32 层合为 1 个共享池块 ID（对应各层同一槽位），让请求块表长度、前缀哈希查找和每步 `BlockTable` H2D 拷贝开销直接缩减 32 倍。
+3. **块表变短，但内部碎片与前缀重算成本均上升**：`block_size` 从 16 扩大到 64 后，同长度序列的块表长度缩为 1/4（减少 Attention 索引间接寻址），但平均每条请求的尾块内部浪费从 8 token 增至 32 token；同时前缀缓存必须按 64 token 整块对齐命中，遇到微小差异或 `num_tokens - 1` 边界截断时最多会多浪费 63 个 token 的重算。
+
+</details>
+
+[章节目录](../README.md) · [本章概览](../Overview.md) · [下一篇：块池与引用计数](02-Block-Pool-and-References.md)

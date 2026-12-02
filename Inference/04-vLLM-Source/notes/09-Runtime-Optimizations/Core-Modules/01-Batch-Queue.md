@@ -46,4 +46,13 @@ batch queue 接收已经形成的计划，保存计划与 Future，决定何时�
 - 一次调用返回 None，为什么仍可能有工作在途？
 - batch queue、AsyncScheduler 与同进程/多进程各自改变什么？
 
+<details>
+<summary>参考答案</summary>
+
+1. **确保多批在途时计划与结果严格配对结算**：当多个批次同时在 GPU/流水线上执行时，收取某批次 `future.result()` 得到的 `ModelRunnerOutput` 只包含紧凑采样 token，必须与当初下发该批次的那份 `SchedulerOutput` 一同传入 `update_from_output(scheduler_output, model_output)`，否则会导致请求的 token 进度与归属彻底错位。
+2. **下发新批次后故意不阻塞等待，待队列满或无新工作时再收取**：只要 `len(batch_queue) < batch_queue_size` 且仍有请求可调度，`step_with_batch_queue()` 把新批次塞入队列后就立刻返回 `None` 让下一轮继续填满流水线；此时队列中正躺着尚未取回结果的在途批次，因此 `has_work()` 必须同时检查调度器与 `batch_queue`。
+3. **三者处于完全正交的系统层级**：`batch_queue` 改变核心允许同时在途的批次数与 `Future`/计划配对收取时机；`AsyncScheduler` 改变调度器在上一轮结果尚未回传时如何靠输出占位（`num_output_placeholders`）提前构造下一轮计划；同进程/多进程仅改变入口与核心之间的通信与驱动方式，不改变前两者的执行契约。
+
+</details>
+
 [章节目录](../README.md)

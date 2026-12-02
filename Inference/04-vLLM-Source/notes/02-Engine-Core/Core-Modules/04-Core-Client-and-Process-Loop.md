@@ -1,130 +1,48 @@
 # 04 · 核心客户端与进程循环
 
-**这一篇回答：谁接收新请求，谁反复调用核心 step，结果又怎样返回入口。** 同进程靠调用方推进，多进程靠核心后台循环推进。
+## 1. 核心问题与设计动机
 
-## 1. 职责与边界
+如果把 `EngineCore` 与前端入口（分词、反分词、HTTP/业务逻辑）放在同一个 Python 进程，CPU 密集的文本编解码与 Python GIL 争抢会直接打断 GPU 喂料节奏；而单测或轻量调试又希望免去跨进程通信的额外开销。
 
-`LLMEngine` 通过 EngineCoreClient 联系核心。同样是 `add_request()` 和 `get_output()`，不同客户端的内部路线不同。
+vLLM 用统一的 `EngineCoreClient` 接口屏蔽了两种驱动形态：`InprocClient` 在同进程由调用方被动拉动，`SyncMPClient` 则通过 ZMQ 通信把核心隔离到独立的 `EngineCoreProc` 后台进程主动推进。本篇承接入口的 `add_request`/`get_output` 调用，止于核心结果的跨进程或进程内交付；在线异步客户端归属 11，多批在途队列归属 09。
 
-| 路径 | 核心在哪里 | 谁推进执行 |
+## 2. 核心数据结构与源码入口
+
+| 文件 | 类 / 方法 | 职责 |
 | --- | --- | --- |
-| InprocClient | 与入口在同一进程 | get_output 调用核心 step_fn |
-| SyncMPClient | 核心在后台进程 | EngineCoreProc.run_busy_loop |
+| [core_client.py](../../../vllm/vllm/v1/engine/core_client.py) | `EngineCoreClient.make_client` | 按 `(multiprocess_mode, asyncio_mode)` 选择客户端实现 |
+| [core_client.py](../../../vllm/vllm/v1/engine/core_client.py) | `InprocClient`、`SyncMPClient` | 同进程直调封装 vs 跨进程 ZMQ 收发与异常透传 |
+| [core.py](../../../vllm/vllm/v1/engine/core.py) | `EngineCoreProc.run_busy_loop`、`_process_input_queue`、`_process_engine_step` | 核心独立进程的输入吸纳、主循环驱动与输出投递 |
 
-这里的“同进程”指入口与核心的关系；Executor 的 Worker 布置还由执行配置决定。它不直接等同于所有模型工作都在一个进程。
-
-本篇读清调用、队列和循环。消息序列化格式、启动握手、在线异步接口及数据并行协调，可以结合各自场景阅读。
-
-## 2. 源码定位与队列
-
-| 文件 | 类 | 关注内容 |
+| 线程交接队列 | 所在进程 | 连接的两端与承载内容 |
 | --- | --- | --- |
-| [vllm/v1/engine/core_client.py](../../../vllm/vllm/v1/engine/core_client.py) | InprocClient | add_request、get_output |
-| 同上 | SyncMPClient | add_request、get_output、_send_input |
-| [vllm/v1/engine/core.py](../../../vllm/vllm/v1/engine/core.py) | EngineCoreProc | 输入输出线程、run_busy_loop、_process_input_queue、_process_engine_step |
+| `input_queue` | 核心进程 | 输入 I/O 线程 → 主循环；存放已预处理的 `(ADD, (Request, wave))` 与 `ABORT` 等消息 |
+| `output_queue` | 核心进程 | 主循环 → 输出 I/O 线程；存放 `(client_index, EngineCoreOutputs)` |
+| `outputs_queue` | 客户端进程 | 客户端接收线程 → `get_output()`；存放解码后的核心输出或后台异常 |
 
-多进程路径中有两侧各自的队列，注意属性名：
+## 3. 主干机制与关键代码
 
-| 名称 | 所在侧 | 保存什么 |
-| --- | --- | --- |
-| input_queue | 核心进程 | 输入线程接收并准备好的消息，等待核心循环处理 |
-| output_queue | 核心进程 | 核心产生的结果，等待输出线程发送 |
-| outputs_queue | 客户端进程 | 从核心收到的结果，供 get_output 取出 |
+### 3.1 同进程模式由 `get_output` 被动推进，多进程模式将提交与取数解耦为 ZMQ 消息收发
 
-跨进程传递经过通信通道；这些 Queue 本身是对应进程里线程之间的交接点。
-
-## 3. 实现分析
-
-### 3.1 选择客户端
-
-```python
-# 文件：vllm/v1/engine/core_client.py
-# 类：EngineCoreClient
-# 函数：make_client
-# 源码范围：L89–L112（连续节选）
-@staticmethod
-def make_client(
-    multiprocess_mode: bool,
-    asyncio_mode: bool,
-    vllm_config: VllmConfig,
-    executor_class: type[Executor],
-    log_stats: bool,
-) -> "EngineCoreClient":
-    # TODO: support this for debugging purposes.
-    if asyncio_mode and not multiprocess_mode:
-        raise NotImplementedError(
-            "Running EngineCore in asyncio without multiprocessing "
-            "is not currently supported."
-        )
-
-    if multiprocess_mode and asyncio_mode:
-        return EngineCoreClient.make_async_mp_client(
-            vllm_config, executor_class, log_stats
-        )
-
-    if multiprocess_mode and not asyncio_mode:
-        return SyncMPClient(vllm_config, executor_class, log_stats)
-
-    return InprocClient(vllm_config, executor_class, log_stats)
-```
-
-本篇沿 InprocClient 与 SyncMPClient。异步客户端的公共交付方式留在 11。
-
-### 3.2 同进程：直接接收，取输出时推进
+`make_client()` 根据配置路由：同进程 `InprocClient` 在 `add_request()` 时同步完成预处理并入队，而在 `get_output()` 时直接触发一次 `step_fn() + post_step()` 并取回索引 0 的输出；多进程 `SyncMPClient` 的 `add_request()` 通过 ZMQ `send_multipart(..., copy=False)` 发消息，`get_output()` 则阻塞读取 `outputs_queue`，同时把后台接收线程捕获的异常原样抛回主线程。
 
 ```python
 # 文件：vllm/v1/engine/core_client.py
 # 类：InprocClient
-# 函数：add_request
-# 源码范围：L327–L329（连续节选）
-def add_request(self, request: EngineCoreRequest) -> None:
-    req, request_wave = self.engine_core.preprocess_add_request(request)
-    self.engine_core.add_request(req, request_wave)
-```
-
-`preprocess_add_request()` 返回 `(Request, request_wave)`，客户端取出二者，再调用核心接收方法。
-
-取得输出时：
-
-```python
-# 文件：vllm/v1/engine/core_client.py
-# 类：InprocClient
-# 函数：get_output
-# 源码范围：L319–L322（连续节选）
+# 函数：get_output、get_supported_tasks、add_request
+# 源码范围：L319–L329（连续节选）
 def get_output(self) -> EngineCoreOutputs:
     outputs, model_executed = self.engine_core.step_fn()
     self.engine_core.post_step(model_executed=model_executed)
     return outputs and outputs.get(0) or EngineCoreOutputs()
-```
 
-这里先执行 `step_fn()`，再调用 `post_step()`。核心返回按客户端索引组织的结果字典，这条路径取索引 0；没有对应输出时，返回空的 `EngineCoreOutputs`。
+def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
+    return self.engine_core.get_supported_tasks()
 
-```text
-LLMEngine.step
-    → InprocClient.get_output
-    → EngineCore.step_fn
-    → EngineCore.post_step
-    → 将核心输出交回 LLMEngine
-```
-
-因此，同进程的 `get_output()` 同时承担推进核心和取得结果的作用。
-
-### 3.3 多进程：提交是发消息，取输出是读接收队列
-
-```python
-# 文件：vllm/v1/engine/core_client.py
-# 类：SyncMPClient
-# 函数：add_request
-# 源码范围：L904–L907（连续节选）
 def add_request(self, request: EngineCoreRequest) -> None:
-    if self.is_dp:
-        self.engines_running = True
-    self._send_input(EngineCoreRequestType.ADD, request)
+    req, request_wave = self.engine_core.preprocess_add_request(request)
+    self.engine_core.add_request(req, request_wave)
 ```
-
-`_send_input()` 将消息类型与编码后的请求发送到核心。核心接收线程解码 ADD 消息，在那里调用 `preprocess_add_request()` 创建 Request，再将 `(Request, request_wave)` 放入核心 `input_queue`。
-
-客户端取结果的代码是：
 
 ```python
 # 文件：vllm/v1/engine/core_client.py
@@ -144,11 +62,9 @@ def get_output(self) -> EngineCoreOutputs:
     return outputs
 ```
 
-这里没有直接调用核心 step，而是等待客户端接收队列中的结果。接收线程转交的后台异常也会在这里抛出。`wave_complete` 对应数据并行协调，单核心主线先关注结果的取得。
+### 3.2 后台主循环“先排空输入、再推进一步”，无工作时阻塞挂起而非空转
 
-### 3.4 后台循环先处理输入，再执行核心
-
-`EngineCoreProc` 继承 EngineCore，复用其调度与执行能力，并增加进程通信和循环：
+`EngineCoreProc.run_busy_loop()` 持续循环：先调用 `_process_input_queue()`（无工作时阻塞在 `input_queue.get(block=True)` 等待唤醒；一旦活跃则非阻塞排空当前积压的所有 `ADD`/`ABORT` 消息），再进入 `_process_engine_step()` 执行一轮 `step_fn()`，将产出写入 `output_queue` 并调用 `post_step()`。若本轮未执行模型但调度器仍有挂起工作（如等待远端 KV），主动 `time.sleep(0.001)` 让出 GIL 给后台传输线程。
 
 ```python
 # 文件：vllm/v1/engine/core.py
@@ -169,83 +85,63 @@ def run_busy_loop(self):
     raise SystemExit
 ```
 
-`_process_input_queue()` 的作用分为两部分：没有工作时等待输入，有工作时再处理已经排队的消息。ADD、ABORT 等消息交给 `_handle_client_request()` 分派：
-
-```python
-# 文件：vllm/v1/engine/core.py
-# 类：EngineCoreProc
-# 函数：_handle_client_request
-# 源码范围：L1512–L1520（连续节选）
-if request_type == EngineCoreRequestType.WAKEUP:
-    return
-elif request_type == EngineCoreRequestType.ADD:
-    req, request_wave = request
-    if self._reject_add_in_shutdown(req):
-        return
-    self.add_request(req, request_wave)
-elif request_type == EngineCoreRequestType.ABORT:
-    self.abort_requests(request)
-```
-
-ADD 消息里的请求已经由输入线程预处理为 Request，循环中继续调用核心 `add_request()`；ABORT 消息交给核心取消方法。
-
-循环允许在执行轮次之间接收新请求和取消。它不需要等一条请求生成完整回答后，才接收另一条请求。
-
-### 3.5 执行一轮，把结果交给输出线程
-
 ```python
 # 文件：vllm/v1/engine/core.py
 # 类：EngineCoreProc
 # 函数：_process_engine_step
-# 源码范围：L1435–L1444（连续节选）
-def _process_engine_step(self) -> bool:
-    """Called only when there are unfinished local requests."""
+# 源码范围：L1438–L1450（连续节选）
+# Step the engine core.
+outputs, model_executed = self.step_fn()
+# Put EngineCoreOutputs into the output queue.
+for output in outputs.items() if outputs else ():
+    self.output_queue.put_nowait(output)
+# Post-step hook.
+self.post_step(model_executed)
 
-    # Step the engine core.
-    outputs, model_executed = self.step_fn()
-    # Put EngineCoreOutputs into the output queue.
-    for output in outputs.items() if outputs else ():
-        self.output_queue.put_nowait(output)
-    # Post-step hook.
-    self.post_step(model_executed)
+# If no model execution happened but there is still scheduler work
+# (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
+# the GIL briefly to allow background transfer threads to make progress.
+if not model_executed and self.scheduler.has_requests():
+    time.sleep(0.001)
 ```
 
-`step_fn()` 返回的字典按客户端索引组织。遍历 `outputs.items()` 得到 `(client_index, EngineCoreOutputs)`，将它们放入核心 `output_queue`，输出线程据此发送给对应客户端。
+## 4. 避坑点与跨进程并发流转
 
-`has_work()` 除了查看 Scheduler 的工作，还会检查 batch queue。即使没有新的请求可安排，在途批次仍可能需要取回和处理。
-
-消息等待、队列读写和空闲检查共同决定循环何时等待输入、何时继续推进；不必将名字里的 busy 理解为始终空转计算。
-
-## 4. 用一条多进程请求串起两侧
+多进程模式下，入口提交、核心循环与结果回传通过三个线程交接队列解耦并行：
 
 ```text
-入口进程                              核心进程
-
-LLMEngine.add_request
-    → SyncMPClient 发送 ADD          → 输入线程解码并创建 Request
-                                        → input_queue
-                                        → 后台循环处理 ADD
-                                        → Scheduler 保存请求
-
-                                    后台循环反复调用 step_fn
-                                        → 调度、执行、更新
-                                        → output_queue
-                                        → 输出线程发送
-
-客户端接收线程                      ← 核心增量结果
-    → outputs_queue
-    → SyncMPClient.get_output
-    → LLMEngine.step
-    → OutputProcessor 处理
+入口进程                                核心进程（EngineCoreProc）
+add_request ─ZMQ(copy=False)──────────▶ 输入线程：解码 + preprocess_add_request ─▶ input_queue
+                                                                                     ▼
+                                        主循环：排空 input_queue → step_fn() → post_step()
+                                                                                     ▼
+get_output ◀─ outputs_queue ◀─ 接收线程 ◀──ZMQ── 输出线程 ◀───────────────────── output_queue
 ```
 
-后台执行可以与入口提交其他请求、处理输出交错进行。因此，入口调用一次 `LLMEngine.step()` 与核心执行一次 step 不保证严格一一对应。
+**容易误解的点：**
+- **“同进程”仅指入口与 `EngineCore` 同进程**：底层 `Executor` 依然可以启动多卡 Worker 进程，二者不是同一维度的配置。
+- **`run_busy_loop` 空闲时并不空转吃满 CPU**：`has_work()` 为假时会阻塞在 `input_queue.get(block=True)`；且 `has_work()` 会同时检查调度器与 `batch_queue`，避免遗漏在途批次。
+- **多进程下入口 `step()` 与核心 `step_fn()` 不一一对应**：后台循环按 GPU 节奏自主推进，可能已产出多轮增量缓存在 `outputs_queue` 中等待入口消费。
+- **`asyncio_mode=True` 且 `multiprocess_mode=False` 目前不受支持**：`make_client()` 会直接抛出 `NotImplementedError`。
 
-## 5. 阅读检查
+## 5. 性能视角与自测
 
-- 为什么同名的 get_output，在两条路径里做的事情不同？
-- Request 是在核心输入线程还是后台循环里构造的？
-- 核心 output_queue 与客户端 outputs_queue 分别连接哪两段？
-- 谁调用 step_fn，谁调用 post_step？
+- **独立进程架构是 vLLM V1 吞吐跃升的核心基石**：Python 存在全局解释器锁（GIL）。如果前端分词、反分词、停止字符串扫描和 API 协程与核心同进程，高并发下 GIL 争抢会让 GPU 频繁“挨饿”。独立 `EngineCoreProc` 让调度与 GPU 下发独占一核，显著提升吞吐并压低 TPOT 尾延迟。
+- **三段并发流水 + ZMQ 零拷贝压低 IPC 开销**：核心进程内输入线程（解码与 `Request` 构造）、主线程（调度与 GPU 执行）、输出线程（编码回传）并行流水；`SyncMPClient._send_input` 使用 `send_multipart(msg, copy=False)` 对多模态 tensor/ndarray 帧零拷贝发送，减少大对象内存复制。
+- **步间批量吸纳提升 Continuous Batching 密度**：每次 `step_fn()` 前 `_process_input_queue()` 一次性排空期间到达的全部新请求，确保下一轮调度第一时间将并发请求合批进入 GPU，缩短 TTFT 并提高算力利用率。
 
-[章节目录](../README.md) · [上一篇：Step 与执行闭环](03-Step-and-Execution-Loop.md) · [下一篇：完成、取消与清理](05-Completion-and-Abort.md)
+**自测思考：**
+1. 为什么在 `not model_executed and self.scheduler.has_requests()` 时要主动 `time.sleep(0.001)`，而不是继续全速自旋？
+2. 为什么说多进程架构下 `Request` 的构造放在输入线程而不是主循环里，对高并发场景尤为关键？
+3. 对比 `InprocClient` 与 `SyncMPClient`：在离线单次大批量推理（如一次性提交 1000 条 prompt）中，多进程隔离依然能带来哪些性能收益？
+
+<details>
+<summary>参考答案</summary>
+
+1. **避免主线程占满 GIL 饿死后台传输线程**：当本轮没执行模型但调度器仍有挂起请求（如 `WAITING_FOR_REMOTE_KVS` 或等待延迟 KV 释放）时，打破僵局依赖后台 I/O 线程或 KVConnector 线程推进状态。若主循环 100% 忙等空转，会持续霸占 CPU 与 Python GIL，反而拖慢后台传输线程完成；小睡 1 ms 既释放 GIL 又几乎不增加感知延迟。
+2. **让新请求预处理与 GPU 前向真正并行**：构造 `Request` 包含计算块哈希、多模态特征查重和触发 `grammar_init`。放在输入线程后，每当主线程在跑 GPU 前向（已释放 GIL）时，输入线程就能同步把期间涌入的新请求全部转换好放进 `input_queue`，主循环步间只需极快地把现成对象塞入调度器，避免突发流量卡死 Decode 步长。
+3. **实现前端渲染/解码与后台 GPU 计算的全程流水重叠**：离线批量提交 1000 条 prompt 时，前端用生成器逐条分词提交——第 1 条送出后独立核心进程即立刻启动 GPU Prefill，与剩余 999 条的 CPU 分词并行；收集阶段前端增量解码、统计与拼装 `RequestOutput` 也不阻塞后台 GPU 连续推进，整体端到端墙钟时间显著优于同进程串行模式。
+
+</details>
+
+[章节目录](../README.md) · [上一篇：Step 与执行闭环](03-Step-and-Execution-Loop.md) · [下一篇：完成与取消的核心交接](05-Completion-and-Abort.md)

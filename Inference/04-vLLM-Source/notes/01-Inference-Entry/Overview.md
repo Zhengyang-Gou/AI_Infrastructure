@@ -1,142 +1,81 @@
 # Inference Entry Overview
 
-本文说明入口模块的组件框架、执行路线与数据变化。先建立整体认识，再沿 [Core-Modules](Core-Modules/) 中的六篇笔记阅读具体函数与状态实现。
+**Inference Entry 是用户代码与核心引擎之间的协议翻译与 CPU 预处理隔离层。** 它将碎片化的用户输入整理成合法的 `EngineCoreRequest`，再把核心按步吐出的增量 token ID 还原成完整文本与 `RequestOutput`，从而把 CPU 密集的文本编解码彻底挡在核心进程之外。
 
-## 1. 整体职责与阅读场景
-
-入口连接用户调用与引擎核心：将 prompts 和生成参数准备成可提交的请求，持续处理核心输出，再返回用户结果。
-
-场景设定见[顶层 README](../README.md) 第 1 节。引擎初始化先建立组件与执行资源；随后一次次生成调用复用引擎，创建各自的请求状态。调度、KV Cache 分配与模型前向由核心及下游模块负责。
-
-## 2. 组件框架：对象怎样组织
+## 1. 组件拓扑与职责分工
 
 ```text
-LLM：用户持有的入口对象
-├─ 继承 OfflineInferenceMixin：复用离线流程编排方法
-└─ 持有 LLMEngine：组织请求与结果的核心交接
-   ├─ renderer：具体 Renderer 实例，公共基类是 BaseRenderer
-   ├─ InputProcessor：请求校验与构造
-   ├─ OutputProcessor：请求输出状态、解码与结果构造
-   └─ EngineCoreClient：提交请求、取输出、取消
-          ↓↑
-      核心边界：接收请求、返回执行增量
+LLM（用户入口，持有跨调用复用的长生命周期资源）
+├─ 继承 OfflineInferenceMixin：离线批量对齐、生成器提交、异常回滚与排序收集
+└─ 组合 LLMEngine：入口总控，串联输入、输出与核心客户端
+   ├─ renderer（BaseRenderer）：异构输入解析、分词与 EngineInput 封装
+   ├─ InputProcessor：快速失败校验、参数克隆补全与内外 ID 映射
+   ├─ OutputProcessor：维护 RequestState、增量解码、停止字符串与结果组装
+   └─ EngineCoreClient（self.engine_core）：提交请求、拉取增量、转交取消
+          │ ▲
+          ▼ │  跨进程或进程内边界（详见 02 · Engine Core）
+      EngineCore / EngineCoreProc
 ```
 
-`LLMEngine` 创建 renderer 等组件，`LLM` 复用其中的 renderer 与输入处理器引用；同一组件可以被多处引用。Mixin 方法运行在同一个 `LLM` 实例上，组件则是被引用和调用的对象。
-
-| 组件 | 在入口主线中的职责 | 对应 Core |
+| 组件 | 核心职责 | 对应篇目 |
 | --- | --- | --- |
-| LLM | 汇集初始化配置，提供公共接口 | 01 |
-| OfflineInferenceMixin | 对齐批量参数，提交并收集请求 | 02 |
-| Renderer / BaseRenderer | 解析后的输入渲染、分词与 EngineInput 构造 | 03 |
-| InputProcessor | 校验并补全执行请求 | 04 |
-| LLMEngine | 衔接 processor、输出状态和核心客户端 | 05 |
-| EngineCoreClient | 隔离核心执行与通信方式 | 05；内部继续到下一章 |
-| OutputProcessor / RequestState | 跨轮累积输出、解码、判停、组织结果 | 06 |
+| `LLM` | 汇总配置触发一次初始化，复用引擎组件引用并提供公共接口 | [01](Core-Modules/01-LLM-and-Initialization.md) |
+| `OfflineInferenceMixin` | 参数广播对齐、逐条渲染提交、失败全量回滚与结果重排 | [02](Core-Modules/02-Offline-Inference-Flow.md) |
+| `BaseRenderer` | 将文本/Token IDs/多模态输入统一收敛为 `EngineInput` | [03](Core-Modules/03-Renderer-and-EngineInput.md) |
+| `InputProcessor` | 入口边界校验、参数隔离克隆补全、生成防碰撞内部 ID | [04](Core-Modules/04-InputProcessor-and-EngineCoreRequest.md) |
+| `LLMEngine` | 严守“先登记后提交”与“取增量 → 处理 → 回传取消”闭环 | [05](Core-Modules/05-LLMEngine-and-Core-Boundary.md) |
+| `OutputProcessor` / `Detokenizer` | 跨轮状态保存、$O(1)$ 增量解码、停止串截断与入口清理 | [06](Core-Modules/06-OutputProcessor-and-Detokenization.md) |
 
-## 3. 执行路线：先初始化，再提交和收集
-
-### 3.1 初始化路线
+## 2. 全链路数据形态与内外 ID 演变
 
 ```text
-用户创建 LLM
-    → 汇集 EngineArgs
-    → 引擎工厂创建 VllmConfig、选择 Executor
-    → 创建 LLMEngine
-        → 创建 renderer、InputProcessor、OutputProcessor
-        → 创建 EngineCoreClient，准备核心执行体系
-    → LLM 保存配置与组件引用，初始化计数器并预热 renderer
+用户 Prompt（str / dict / token list）
+  ─[Renderer]──────▶ EngineInput（普通文本为 TokensInput，注入 arrival_time）
+  ─[InputProcessor]▶ EngineCoreRequest（校验通过、克隆补全参数、带外部 ID）
+  ─[LLMEngine]─────▶ assign_request_id（内部 ID = "{外部 ID}-{8位随机}"）
+                     先登记 RequestState[内部 ID]，再交 EngineCoreClient
+  ─[EngineCore]────▶ EngineCoreOutputs（多轮增量，只携带内部 ID 与新 token IDs）
+  ─[OutputProcessor]▶ 增量解码 + 停止串检查 → RequestOutput（恢复外部 ID）
 ```
 
-入口配置的处理见 [01 · LLM 与初始化](Core-Modules/01-LLM-and-Initialization.md)。模型与 GPU 资源的准备会继续进入核心和执行器；renderer 预热是输入处理侧的工作。
-
-### 3.2 请求提交路线
-
-```text
-LLM.generate
-    → OfflineInferenceMixin._run_completion
-        → _add_completion_requests
-            → 对齐 prompts 与逐请求参数
-            → 逐条预处理，调用 renderer 得到 EngineInput
-            → 分配外部 ID，设置 FINAL_ONLY
-            → LLMEngine.add_request
-                → InputProcessor.process_inputs → EngineCoreRequest
-                → 分配内部 ID，保留外部 ID
-                → OutputProcessor.add_request → 登记 RequestState
-                → EngineCoreClient.add_request → 核心
-```
-
-提交阶段通过生成器逐条渲染、逐条提交。输出状态在提交接口调用之前建立，为后续增量结果准备好上下文；核心何时执行不在入口模块展开。
-
-### 3.3 结果收集路线
-
-```text
-OfflineInferenceMixin._run_engine
-    → 仍有未完成请求时，重复 LLMEngine.step
-        → EngineCoreClient.get_output → EngineCoreOutputs
-        → OutputProcessor.process_outputs
-            → 用内部 ID 找 RequestState
-            → 更新 Token、文本与结束信息
-            → 按输出模式构造 RequestOutput
-            → 完成清理，返回需要核心取消的请求（如有）
-        → EngineCoreClient.abort_requests（如有）
-        → 将用户结果交给收集循环
-    → 收集 finished 结果，按外部 ID 恢复输入顺序
-```
-
-同步 `generate` 最终返回完整结果，内部仍持续处理增量。`FINAL_ONLY` 限制用户对象的交付时机，不会跳过中间 Token 的处理。
-
-`LLMEngine.step` 是入口的一轮交互：取得一批核心输出，调用输出处理器，再交出用户结果和必要的取消指令。本章只使用客户端契约，不展开其驱动方式。
-
-## 4. 数据路线：每次转换增加什么
-
-```text
-Prompt
-  → 解析、渲染与分词 → EngineInput
-  → 结合参数与请求信息 → EngineCoreRequest
-  → 核心调度和执行 → EngineCoreOutput（多轮增量）
-  → 结合 RequestState 解码与组织 → RequestOutput
-```
-
-| 数据表示 | 核心含义 | 负责转换的组件 |
+| 数据对象 | 所在边界 | 关键特征 |
 | --- | --- | --- |
-| Prompt | 用户提供的文本、Token IDs 等输入形式 | 离线编排与输入解析 |
-| EngineInput | 统一的模型输入内容，普通文本路径为 TokensInput | Renderer |
-| EngineCoreRequest | 加入经过验证的生成参数、ID、到达时间等执行信息 | InputProcessor，经 LLMEngine 继续提交 |
-| EngineCoreOutput | 一条请求本轮新增的 Token 与状态 | Engine Core 及下游 |
-| RequestOutput | 面向用户的输入信息、候选结果、完成状态等 | OutputProcessor 与 RequestState |
+| `EngineInput` | Renderer → InputProcessor | 统一输入形态与 `type` 标签，仍无采样参数与请求 ID |
+| `EngineCoreRequest` | 入口 → 核心 | 紧凑的 `msgspec.Struct`，适合 ZMQ 跨进程传输 |
+| `RequestState` | 入口常驻内存 | 按内部 ID 索引，保存解码流、累计文本、外部 ID 与输出模式 |
+| `EngineCoreOutput` | 核心 → 入口 | 单请求本轮增量（`new_token_ids` + 核心 `finish_reason`） |
+| `RequestOutput` | 入口 → 用户 | 还原外部 `request_id`，包含一个或多个 `CompletionOutput` |
 
-`EngineCoreOutputs` 是多条 `EngineCoreOutput` 的容器。`RequestOutput.outputs` 中的 `CompletionOutput` 是一个候选；它与外层请求结果属于不同层次。
+## 3. 两条主干流：一次初始化，多次提交与增量收集
 
-入口分配的数字字符串是外部 ID。内部编号后，核心和输出状态表用内部 ID 关联请求；输出处理再将外部 ID 写回 `RequestOutput`。离线结果因此能够按输入顺序排序。
+```text
+【初始化（一次）】
+LLM(...) → EngineArgs → LLMEngine.from_engine_args（VllmConfig + Executor + 多进程开关）
+         → 装配 renderer / InputProcessor / OutputProcessor / EngineCoreClient → renderer.warmup()
 
-## 5. 进入具体实现的阅读路线
+【单次 generate（复用引擎）】
+提交期：对齐参数 → 生成器逐条渲染 → 设 FINAL_ONLY + 外部 ID → 校验/内部 ID → 登记 RequestState → 提交核心
+        （中途任意一条失败 → 按已记录内部 ID 全量 abort 回滚）
+收集期：while has_unfinished_requests():
+          get_output() → process_outputs()（增量解码 + 停止串检查）→ abort_requests(reqs_to_abort)
+        → 收集 finished 结果 → 按 int(外部 request_id) 恢复原始输入顺序
+```
 
-| 顺序 | 本站关注的问题 | 具体实现 |
-| --- | --- | --- |
-| 01 | 配置什么时候创建？调用怎样委托？ | [LLM 与初始化](Core-Modules/01-LLM-and-Initialization.md) |
-| 02 | 一批输入怎样对齐、逐条提交、统一收集？ | [离线推理流程编排](Core-Modules/02-Offline-Inference-Flow.md) |
-| 03 | 输入在哪里解析、分词，哪些字段被保留？ | [Renderer 与输入表示](Core-Modules/03-Renderer-and-EngineInput.md) |
-| 04 | 参数和长度在哪里校验？请求 ID 怎样变化？ | [InputProcessor 与请求构造](Core-Modules/04-InputProcessor-and-EngineCoreRequest.md) |
-| 05 | 提交与状态注册怎样衔接？客户端怎样隔离执行模式？ | [LLMEngine 与核心边界](Core-Modules/05-LLMEngine-and-Core-Boundary.md) |
-| 06 | 增量怎样还原成文本与用户结果？何时清理和反馈取消？ | [输出处理与文本还原](Core-Modules/06-OutputProcessor-and-Detokenization.md) |
+## 4. 必须分清的四组概念
 
-每站先识别输入、输出和持续保存的状态，再阅读对应函数。函数开头的文件、类、名称及行范围可以用于回到本地源码继续追踪。
+- **初始化配置 vs 请求参数**：前者（`EngineArgs` → `VllmConfig`）在 `LLM(...)` 时一次性决定权重、并行与 KV 容量；后者（`SamplingParams`）仅描述单次生成的解码策略，并在入口被克隆隔离。
+- **外部请求 ID vs 内部请求 ID**：入口用递增数字字符串（`"0"`, `"1"`）支持离线有序重排；核心与入口状态表统一使用拼接 8 位随机后缀的内部 ID，杜绝并发重名碰撞。
+- **`LLMEngine.step()` vs 核心 `step()`**：入口 `step()` 是一轮“取核心输出 + 解码判停 + 回传取消”，多进程下与后台核心的 GPU 执行步并不严格一一对应，且 `FINAL_ONLY` 下可能返回空列表。
+- **入口停止字符串 vs 核心判停**：EOS、长度上限由核心调度器判定；文本停止字符串必须经入口增量解码后触发，并借 `reqs_to_abort` 异步反馈给核心早停。
 
-## 6. 用同一条请求回看全过程
+## 5. 入口架构的三个核心性能取舍
 
-假设离线入口收到一条普通文本 Prompt，生成一个候选：
+1. **为什么 Tokenize 与 Detokenize 必须留在入口并与核心解耦**：长上下文 BPE 分词、UTF-8 增量解码和停止字符串扫描均为纯 CPU 且受 Python GIL 约束的操作；留在入口后，核心进程只流转紧凑的整型 token ID，彻底消除对 GPU 调度节拍的干扰。
+2. **为什么离线批量用惰性生成器逐条渲染提交**：在多进程模式下，第 1 条 prompt 刚分词提交，后台核心即可启动 GPU Prefill，使剩余 N-1 条 prompt 的 CPU 渲染与 GPU 计算并行重叠，避免整批预处理造成的冷启动空窗。
+3. **为什么 `FINAL_ONLY` 仍需每轮消费增量并支持入口回传取消**：`FINAL_ONLY` 仅推迟构造用户可见的 `RequestOutput` 以节省对象开销；但跨 token 的停止字符串只能在入口解码后发现，一旦命中必须立即清理入口状态并通过 `reqs_to_abort` 通知核心早停，避免白跑无效 Decode。
 
-| 阶段 | 发生什么 | 此时主要保存什么 |
-| --- | --- | --- |
-| 输入准备 | 文本转换为 Token IDs，建立 EngineInput | 输入内容与到达时间 |
-| 请求构造 | 校验、克隆和补全参数，建立核心请求 | 外部与内部 ID、输入与执行配置 |
-| 提交核心 | 先登记 RequestState，再提交 | 输出模式、解码器、ID 对应关系 |
-| 多轮返回 | 核心增量按内部 ID 找到请求状态 | 已生成 Token、累计文本与停止检查状态 |
-| 请求完成 | 构造最终对象，恢复外部 ID，清理状态 | 完成的 RequestOutput |
+## 6. 阅读路线
 
-如果输出侧先检测到停止字符串，还会通知核心取消；如果提交中途失败，编排层会取消已成功添加的请求。入口状态与核心执行资源通过这些反馈共同收尾。
-
-到这里，入口侧主线已经闭合。下一章从 [Engine Core](../02-Engine-Core/) 继续追踪请求如何进入调度器、执行计划怎样下发，以及输出如何产生。
+按顺序追踪完整生命周期：[01 初始化](Core-Modules/01-LLM-and-Initialization.md) → [02 离线编排](Core-Modules/02-Offline-Inference-Flow.md) → [03 Renderer](Core-Modules/03-Renderer-and-EngineInput.md) → [04 InputProcessor](Core-Modules/04-InputProcessor-and-EngineCoreRequest.md) → [05 LLMEngine](Core-Modules/05-LLMEngine-and-Core-Boundary.md) → [06 输出与解码](Core-Modules/06-OutputProcessor-and-Detokenization.md)，随后进入 [02 · Engine Core](../02-Engine-Core/README.md)。
 
 [返回章节目录](README.md) · [开始阅读 Core 01](Core-Modules/01-LLM-and-Initialization.md)

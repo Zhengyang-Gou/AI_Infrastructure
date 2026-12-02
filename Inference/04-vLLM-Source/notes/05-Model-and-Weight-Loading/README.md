@@ -1,51 +1,45 @@
 # 05 · Model and Weight Loading
 
-**本章回答：模型、权重和执行资源怎样从配置变成可用状态？**
-
-状态：Overview 与 5 篇 Core-Modules 已完成，依据本地源码快照。
+**本章回答：配置、Checkpoint 与显存预算怎样变成可直接执行的 GPU 模型与 KV 存储资源？**
 
 ## 1. 职责边界
 
 | 项目 | 契约 |
 | --- | --- |
-| 输入 | VllmConfig、模型配置、权重文件；外部交回的 KVCacheConfig |
-| 输出 | 就绪的 Worker、加载权重的模型、可用 KV 字节预算、已分配并绑定的 KV 张量与基础预热结果 |
-| 本章负责 | Worker 本地设备准备、模型注册与实例化、权重发现/读取/映射/装载/后处理、显存探测、KV 张量初始化、基础 eager 预热 |
-| 终点 | 资源可供执行接口使用；不推演用户请求的逐轮运行 |
+| 输入 | `VllmConfig`、模型配置、本地权重文件；外部交回的 `KVCacheConfig` |
+| 输出 | 就绪的 `Worker`/`GPUModelRunner`、装载完权重的模型、可用 KV 字节预算、已绑定 KV 张量与预热完成态 |
+| 本章负责 | Worker 设备环境准备、模型架构注册与实例化、权重发现/流式读取/融合映射/后处理、显存探测、KV 物理张量分配与基础 eager 预热 |
+| 唯一终点 | 止于执行资源就绪；不展开逐轮请求的输入打包、前向调度与采样计算 |
 
-| 内容 | 唯一归属 |
+| 关联内容 | 唯一归属 |
 | --- | --- |
-| EngineCore 如何按依赖组织初始化调用 | 02 Engine Core |
-| KV 分组、容量公式、块数规划与运行期间块管理 | 04 KV Cache Management |
-| 逐轮输入、block table、slot_mapping 与模型执行 | 06 Model Execution |
-| Attention 物理布局、元数据和 kernel | 07 Attention Backend |
-| 采样算法 | 08 Sampling |
-| torch.compile、图捕获/重放与其专用预热 | 09 Runtime Optimizations |
-| 权重跨 rank 切分、进程组拓扑与协调 | 10 Distributed Execution |
+| `EngineCore` 按依赖编排初始化调用顺序 | [02 · Engine Core](../02-Engine-Core/README.md) |
+| KV 分组、容量公式、块数规划与运行期块借还 | [04 · KV Cache Management](../04-KV-Cache-Management/README.md) |
+| 逐轮输入、`BlockTable`、`slot_mapping` 与模型前向 | [06 · Model Execution](../06-Model-Execution/README.md) |
+| Attention 物理维度、元数据与 kernel 读写 | [07 · Attention Backend](../07-Attention-Backend/README.md) |
+| `torch.compile`、CUDA Graph 捕获/重放与其专用预热 | [09 · Runtime Optimizations](../09-Runtime-Optimizations/README.md) |
+| 权重跨 rank 切分、进程组拓扑与多卡协调 | [10 · Distributed Execution](../10-Distributed-Execution/README.md) |
 
-固定主线为单卡、普通文本、非量化、本地 safetensors、V1 GPUModelRunner、enforce_eager=True。权重读取沿 DefaultModelLoader；需要消除 auto 格式选择差异时显式指定 load_format="safetensors"。Qwen2 仅用于说明名称映射，不要求所有模型采用相同加载规则。
+## 2. 篇目与行文结构
 
-## 2. 正文范围与阅读顺序
+先读 [Overview](Overview.md) 建立模型、权重与 KV 存储三条资源线的就绪顺序，再按 01 → 05 顺序深入。每篇 Core-Modules 统一按「核心问题与动机 → 数据与入口 → 主干机制与关键代码 → 避坑点（按需推演） → 性能视角与自测」组织，跨章边界仅在本页与各篇开头交代一次。
 
-先读 [Overview](Overview.md)，再进入以下正文：
-
-| 顺序 | 笔记 | 唯一负责的内容 |
+| 顺序 | 篇目 | 核心聚焦 |
 | --- | --- | --- |
-| 01 | [Worker 与模型构造](Core-Modules/01-Worker-and-Model-Construction.md) | 本地设备/Runner、架构解析、模型类实例化 |
-| 02 | [权重文件与加载流程](Core-Modules/02-Weight-Files-and-Loading.md) | loader 选择、文件过滤、迭代器与装载调用 |
-| 03 | [权重映射与后处理](Core-Modules/03-Weight-Mapping-and-Postprocessing.md) | 名称/融合片段映射、参数写入与装载后的格式处理 |
-| 04 | [显存探测与 KV 张量初始化](Core-Modules/04-Memory-Profiling-and-KV-Initialization.md) | 测得字节预算，消费外部配置，分配并绑定存储 |
-| 05 | [基础预热与就绪检查](Core-Modules/05-Eager-Warmup-and-Readiness.md) | eager dummy 调用、sampler 缓冲、随机种子恢复与验收 |
-
-01 不读取 checkpoint；02 不进入参数布局算法；03 不展开前向 kernel；04 不重算块容量；05 不重讲初始化编排或图优化。
+| 01 | [Worker 与模型构造](Core-Modules/01-Worker-and-Model-Construction.md) | 设备初始化与基线显存快照、注册表解析与 `vllm_config` 上下文实例化 |
+| 02 | [权重文件与加载流程](Core-Modules/02-Weight-Files-and-Loading.md) | `DefaultModelLoader`、分片索引过滤与 `safetensors` 流式迭代器 |
+| 03 | [权重映射与后处理](Core-Modules/03-Weight-Mapping-and-Postprocessing.md) | QKV/GateUp 融合映射（`shard_id`）、`AutoWeightsLoader` 与装载后重排 hook |
+| 04 | [显存探测与 KV 张量初始化](Core-Modules/04-Memory-Profiling-and-KV-Initialization.md) | `profile_run` 实测非 KV 峰值、`int8` 字节缓冲分配与 `bind_kv_cache` |
+| 05 | [基础预热与就绪检查](Core-Modules/05-Eager-Warmup-and-Readiness.md) | `kernel_warmup`、末端采样器缓冲预热、随机种子恢复与就绪验收 |
 
 ## 3. 验收
 
-- 区分 HF 配置、vLLM 模型类和实际模型实例。
-- 解释目录/分片索引怎样得到 (name, tensor) 迭代器。
-- 跟踪一条 Qwen2 q_proj 权重如何写入融合参数，区分融合片段与 TP rank。
-- 解释本地 memory_profiling 的实际扣减口径，避免重复减权重。
-- 区分 KVCacheConfig 的存储描述与实际张量、绑定引用。
-- 说明 enforce_eager=True 为什么仍需 profile 和基础预热。
+固定主线为单卡、普通文本、非量化、本地 `safetensors`、V1 `GPUModelRunner`、`enforce_eager=True`（见 [总目录 §1](../README.md#1-固定运行配置)）。读完本章应能回答：
 
-[源码纵览](../00-Overview.md) · [返回模块索引](../README.md)
+- 为什么 vLLM 不直接用 HF `AutoModelForCausalLM.from_pretrained`，而要走自建注册表与 `safetensors` 流式加载？
+- 为什么加载时要把 `q_proj`/`k_proj`/`v_proj` 融合成 `qkv_proj`，它对推理性能带来了什么直接收益？
+- 为什么 `memory_profiling` 用 `total_consumed + transient_peak_headroom` 统计非 KV 显存，而不单独再减一遍模型权重？
+- 为什么底层 KV 存储用 `torch.int8` raw buffer 分配，以及 `bind_kv_cache` 完成了什么？
+- 为什么即使设了 `enforce_eager=True`，启动期依然需要跑 `kernel_warmup` 和 `_dummy_sampler_run`？
+
+[源码纵览](../00-Overview.md) · [上一章：KV Cache Management](../04-KV-Cache-Management/README.md) · [下一章：Model Execution](../06-Model-Execution/README.md)

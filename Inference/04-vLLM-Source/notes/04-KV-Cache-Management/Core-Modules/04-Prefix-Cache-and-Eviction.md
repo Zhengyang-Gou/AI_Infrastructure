@@ -1,23 +1,25 @@
 # 04 · 前缀缓存与淘汰
 
-## 1. 职责与边界
+## 1. 核心问题与设计动机
 
-本篇负责前缀的身份、查找、登记与失效。输入是请求 token 历史、隔离元数据和块池索引；输出是可复用块与命中长度。取得引用使用块池 touch 接口，不重讲引用数实现。
+在多轮对话、Agent 工具调用与固定 System Prompt 场景下，大量请求的前几千个 token 完全一致。因为因果注意力（Causal Attention）中每个 token 的 K/V 只依赖它自己及之前的全部历史，只要两个请求从开头到第 $k$ 个完整块完全相同，其对应的 KV 物理数据就是数学等价的。
 
-## 2. 源码定位与索引
+Prefix Cache 通过**链式块哈希（Chained Block Hash）**将“从第 0 个 token 到当前块”的完整前缀压缩成 $O(1)$ 查找键，让不同请求零拷贝复用同一物理块，同时在块被覆写时精准摘除旧哈希避免串味。本篇负责前缀身份、查找、登记与淘汰；引用计数维护归 02，容量分配归 03。
 
-| 文件 | 重点 |
-| --- | --- |
-| [kv_cache_utils.py](../../../vllm/vllm/v1/core/kv_cache_utils.py) | hash_block_tokens、get_request_block_hasher、resolve_kv_cache_block_sizes |
-| [kv_cache_manager.py](../../../vllm/vllm/v1/core/kv_cache_manager.py) | get_computed_blocks、prefix_cache_lookup_enabled |
-| [single_type_kv_cache_manager.py](../../../vllm/vllm/v1/core/single_type_kv_cache_manager.py) | FullAttentionManager.find_longest_cache_hit、cache_blocks |
-| [block_pool.py](../../../vllm/vllm/v1/core/block_pool.py) | get_cached_block、cache_full_blocks、_maybe_evict_cached_block、evict_blocks |
+## 2. 核心数据结构与源码入口
 
-主线中 hash_block_size、scheduler_block_size 与缓存 block_size 一致。前缀身份还带 group_id，避免不同缓存组的相同 token hash 被混用。
+| 文件 | 类 / 函数 | 职责 |
+| --- | --- | --- |
+| [kv_cache_utils.py](../../../vllm/vllm/v1/core/kv_cache_utils.py) | `hash_block_tokens`、`get_request_block_hasher` | 生成包含父哈希与隔离键的链式块哈希 |
+| [kv_cache_manager.py](../../../vllm/vllm/v1/core/kv_cache_manager.py) | `get_computed_blocks` | 限制最大可命中长度并调用协调器查找前缀 |
+| [single_type_kv_cache_manager.py](../../../vllm/vllm/v1/core/single_type_kv_cache_manager.py) | `FullAttentionManager.find_longest_cache_hit`、`cache_blocks` | 连续完整块命中查询与新满块哈希登记 |
+| [block_pool.py](../../../vllm/vllm/v1/core/block_pool.py) | `get_cached_block`、`_maybe_evict_cached_block`、`evict_blocks` | 按 `(block_hash, group_id)` 索引查询与身份淘汰 |
 
-## 3. 实现分析
+## 3. 主干机制与关键代码
 
-### 3.1 当前块的身份包含历史前缀
+### 3.1 块身份必须串联父哈希与隔离键，防止不同上下文误复用
+
+相同的一段 16 个 token，如果前面的历史前缀不同，其 K/V 数值完全不同；即使前缀相同，跨租户（`cache_salt`）、不同 LoRA 或多模态特征也不能混用。因此 `hash_block_tokens()` 将 `(parent_block_hash, curr_block_token_ids_tuple, extra_keys)` 一起哈希：
 
 ```python
 # 文件：vllm/v1/core/kv_cache_utils.py
@@ -33,18 +35,14 @@ return BlockHash(
 )
 ```
 
-hash 输入包含父块 hash、当前 token 序列和 extra_keys。同样的当前 token，在不同历史前缀下不能直接复用 KV。extra_keys 可包含 cache_salt、LoRA、多模态或 embedding 相关身份；本章只把它们作为缓存隔离输入，不解释内容预处理。
+查找索引还额外带上 `group_id`，防止不同缓存分组间发生哈希碰撞。
 
-get_request_block_hasher 只为新增完整 hash 单元生成链式 hash。生成 hash 表明 token 内容已知，不表明对应 K/V 已经计算。
+### 3.2 命中上限强制留出最后 1 个 token，且从头遇到首个未命中即终止
 
-### 3.2 命中必须是可连续复用的前缀
-
-get_computed_blocks 返回三元组：`(KVCacheBlocks, num_new_computed_tokens, shared_prefix_boundary)`。单组主线最后一项为 0；其他分组使用它记录共享前缀边界。
-
-入口先限制最多命中的位置：
+即使整条 Prompt 的 KV 全在缓存里，模型仍必须对最后一个 token 跑一次前向才能产出首个采样 logits。因此 `get_computed_blocks()` 将 `max_cache_hit_length` 设为 `request.num_tokens - 1`；而 `find_longest_cache_hit()` 因为采用链式哈希，一旦第 $i$ 块未命中，后续所有块必然不匹配，直接 `break`：
 
 ```python
-# 文件：vllm/v1/core/kv_cache_manager.py
+# 文件：vllm/vllm/v1/core/kv_cache_manager.py
 # 类：KVCacheManager
 # 函数：get_computed_blocks
 # 源码范围：L259–L264（连续节选）
@@ -56,12 +54,8 @@ computed_blocks, num_new_computed_tokens, num_uncached = (
 )
 ```
 
-需要留下最后一个已知 token 的前向以得到 logits。完整块对齐可能让重算范围大于一个 token；不能将“所有 Prompt 的 KV 都存在”理解为本次完全无需前向。
-
-FullAttention 的完整块查询从头开始，一旦有一块未命中便停止：
-
 ```python
-# 文件：vllm/v1/core/single_type_kv_cache_manager.py
+# 文件：vllm/vllm/v1/core/single_type_kv_cache_manager.py
 # 类：FullAttentionManager
 # 函数：find_longest_cache_hit
 # 源码范围：L731–L739（连续节选）
@@ -76,20 +70,12 @@ for block_hash in itertools.islice(full_block_hashes, max_length // block_size):
 hit_length = len(computed_blocks[0]) * block_size
 ```
 
-这里只查索引、收集候选，不增加新请求的引用。接入与容量兑现由 allocate_slots 完成。
+### 3.3 复用零拷贝共享物理 ID，淘汰只移除哈希身份不强制回收活跃块
 
-### 3.3 登记和复用不等于复制 GPU 数据
-
-cache_full_blocks 根据请求 hash 将完整块登记到 hash+group_id 索引；同一内容可以有不止一个物理块，索引取一个可用候选。请求正式计算范围推进时，只补登记尚未缓存的部分。
-
-本地 allocate_slots 会在执行下发前登记可缓存的范围。此时必须区分“可按 hash 找到”和“写入已结算”：登记本身不执行 GPU 完成检查，安全复用还依赖调用方与执行路径的顺序约束。本篇只解释缓存元数据，不凭 hash 登记推断 GPU 完成。
-
-复用完整命中块时使用同一物理 ID 并取得引用，普通完整块前缀不要求复制 K/V。
-
-### 3.4 淘汰移除身份，归还只减少引用
+完整块复用直接共享物理 `block_id` 并由 `allocate_slots` 调 `touch()` 增引用，不复制 GPU 数据。当空闲块被 `get_new_blocks()` 借作新内容时，`_maybe_evict_cached_block()` 从哈希表中摘除旧身份并发出块移除事件：
 
 ```python
-# 文件：vllm/v1/core/block_pool.py
+# 文件：vllm/vllm/v1/core/block_pool.py
 # 类：BlockPool
 # 函数：_maybe_evict_cached_block
 # 源码范围：L694–L700（连续节选）
@@ -102,34 +88,40 @@ self._emit_block_removed_events(evicted_hashes)
 return True
 ```
 
-当空闲缓存块被借作新内容时，旧身份必须移除。evict_blocks 也可让仍有引用的块失去前缀身份，但不会仅因此把该块归还到空闲队列。
+## 4. 避坑点与块边界命中推演
 
-reset_prefix_cache 需要没有普通请求占用；源码用“只剩 null block 在用”作为检查条件，不是对正在使用的 KV 强行全部释放。
-
-### 3.5 本地细粒度分支的范围
-
-本地还支持多组缓存下更细的 hash 单元，以及 FullAttentionManager 的部分尾块查找和 CoW。部分命中后，继续写入需要私有块并安排复制，不能直接改共享尾块。
-
-但单组 UnitaryKVCacheCoordinator 要求 hash_block_size 等于块大小，基础主线不进入该细粒度分支。阅读 docstring 中“只缓存完整块”时，也要检查具体配置和函数体，不能将它推广到所有本地实现。
-
-## 4. 手工推演：完整命中仍需留出前向
-
-给定 block_size=16，Prompt 有 32 个 token，已有对应的两个完整缓存块：
+给定 `block_size=16`，一条 32-token Prompt 对应的两个完整块均已缓存：
 
 ```text
-最多复用位置 = 32−1 = 31
-主线按完整块向下对齐：floor(31/16) = 1 个块
-命中 16 个 token；剩余 16 个 token 需要重算
+最大可复用位置 = 32 - 1 = 31
+完整块向下对齐 = floor(31 / 16) = 1 块（16 token）
+结果：命中第 0 块（16 token），第 1 块全部 16 个 token 仍需重算以产出首 token logits
 ```
 
-如果另一个请求在不同的历史前缀后出现相同的第二块 token，其父 hash 不同，也不会与本例第二块共用身份。
+**容易误解的点：**
+- **查询命中 ≠ 已锁定块引用**：`get_computed_blocks()` 仅返回候选块列表；直到 `allocate_slots()` 调 `touch()` 后引用才落账，在此之前若容量不足放弃接纳，不会泄漏引用。
+- **登记哈希 ≠ GPU 已写完数据**：`allocate_slots()` 在 GPU 执行前就登记了新完整块哈希，安全复用依赖执行顺序约束。
+- **淘汰身份 ≠ 释放活跃请求占用**：`evict_blocks()` 可令仍有 `ref_cnt > 0` 的块失去前缀查找身份，但绝不会把正在使用的块塞回空闲队列；`reset_prefix_cache()` 也要求仅剩 `null_block` 占用时才允许重置。
+- **单组完整块规则不等于全部本地分支**：本地源码在细粒度多组场景下还支持部分尾块查找与 CoW 私有化重定向，但基础单组主线要求 `hash_block_size == block_size`。
 
-## 5. 设计原因与自测
+## 5. 性能视角与自测
 
-- 为什么只用当前块 token 作为键不够？
-- 查询命中时是否已经取得请求引用？
-- 为什么 Prompt 恰好落在块边界时仍可能重算一整块？
-- hash 被移除后，持有该块的请求是否必然结束？
-- 单组完整块规则能否直接套到细粒度混合缓存？
+- **将长上下文 Prefill 复杂度从 $O(N^2)$ 压到近似 $O(1)$**：命中 8K 系统提示词前缀时，Prefill 仅需计算用户新增的几十个 token，TTFT 可从数百毫秒直降到十余毫秒，直接把原本 Compute-bound 的首字阶段变成轻量增量计算。
+- **链式哈希 + `break` 截断将查找开销压至 $O(\text{命中块数})$**：请求入核心预处理时增量计算块哈希，查找阶段只需做少量字典查表，且遇首个 miss 立即短路，避免在长 Prompt 上浪费 CPU。
+- **为什么 `block_size` 不能无脑调大**：块越大，最后一块因 `num_tokens - 1` 对齐浪费的重算量越大，且只要中间改了 1 个 token 整块即失效；默认 `block_size=16` 正是在 Attention Kernel 访存效率与前缀复用粒度之间的甜点折中。
 
-[章节目录](../README.md) · [本章概览](../Overview.md)
+**自测思考：**
+1. 为什么 Prompt 长度刚好是 `block_size` 的整数倍（如 32）且全部已缓存时，仍然要重算最后整整 16 个 token？
+2. 为什么多租户线上服务一定要传 `cache_salt`？如果把所有租户放进同一个 Prefix Cache 会有什么隐患？
+3. 为什么说在多轮对话中，`block_size=16` 通常比 `block_size=64` 具有更高的前缀缓存命中率？
+
+<details>
+<summary>参考答案</summary>
+
+1. **必须留出至少 1 个 token 跑前向产出 logits，且单组主线按完整块向下对齐**：缓存里只保存 K/V 而不保存输出 logits，因此 `get_computed_blocks()` 强制设 `max_cache_hit_length = request.num_tokens - 1 = 31`；在基础单组完整块匹配规则下，可命中完整块数为 `floor(31 / 16) = 1` 块（16 token），所以第 2 块全部 16 个 token 必须重算。
+2. **防范跨租户定时侧信道攻击（Timing Side-Channel）**：如果所有租户共用同一份无隔离的 Prefix Cache，恶意租户可以通过构造探测 Prompt 并测量 TTFT 耗时（极快代表命中缓存、较慢代表未命中），逐步反推出其他租户的机密系统提示词或业务上下文。将租户级 `cache_salt` 混入 `extra_keys` 后，不同租户的块哈希彻底隔离。
+3. **块粒度越细，历史对话分叉点前的可复用边界越贴近真实公共前缀**：前缀缓存按完整块匹配，且块内只要最后 1 个 token 发生变化，整块哈希即完全失效。在多轮对话中，用户每轮追加或修改常发生在任意位置，`block_size=16` 最多只浪费 15 个公共 token 未成块，而 `block_size=64` 最多会白白丢掉 63 个已算好的公共前缀 token。
+
+</details>
+
+[章节目录](../README.md) · [上一篇：请求块与增量分配](03-Allocation-and-Request-Blocks.md) · [下一篇：释放与块账本](05-Release-and-Block-Ledger.md)

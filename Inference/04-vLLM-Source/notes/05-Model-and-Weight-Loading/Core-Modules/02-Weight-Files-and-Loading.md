@@ -1,24 +1,25 @@
 # 02 · 权重文件与加载流程
 
-## 1. 职责与边界
+## 1. 核心问题与设计动机
 
-本篇从模型位置与 load_format 开始，解释文件怎样成为权重迭代器，并交给已经创建的模型。模型类选择与参数布局算法分别由 Core 01、03 负责；本篇只说明调用契约。
+大模型权重动辄几十到数百 GB，来源格式多样（`safetensors`、PyTorch `.bin`、分片索引、甚至同目录混放 consolidated 与 sharded 两套权重）。如果把整份 Checkpoint 一次性反序列化到 CPU 内存再拷贝到 GPU，不仅极易触发宿主机 OOM，还会让冷启动耗时飙升到数分钟。
 
-## 2. 源码定位与中间表示
+vLLM 将“怎么读文件”与“怎么填参数”解耦：`BaseModelLoader` 固化加载模板，`DefaultModelLoader` 按格式过滤分片文件并以 `(name, tensor)` 生成器流式吐出张量，交由模型自身消费。本篇止于调用 `model.load_weights(...)`；融合路由与参数拷贝归 03。
 
-| 文件 | 重点 |
-| --- | --- |
-| [gpu_model_runner.py](../../../vllm/vllm/v1/worker/gpu_model_runner.py) | load_model 的加载器调用 |
-| [model_loader/__init__.py](../../../vllm/vllm/model_executor/model_loader/__init__.py) | loader 注册表、get_model_loader |
-| [base_loader.py](../../../vllm/vllm/model_executor/model_loader/base_loader.py) | BaseModelLoader.load_model 共用模板 |
-| [default_loader.py](../../../vllm/vllm/model_executor/model_loader/default_loader.py) | _prepare_weights、_get_weights_iterator、get_all_weights、load_weights |
-| [weight_utils.py](../../../vllm/vllm/model_executor/model_loader/weight_utils.py) | 分片索引过滤、safetensors_weights_iterator |
+## 2. 核心数据结构与源码入口
 
-DefaultModelLoader.Source 描述模型路径、revision、prefix、subfolder 等来源信息。迭代器逐项产出 `(name, tensor)`；它不是按 GPU 执行批次组织的数据。
+| 文件 | 类 / 函数 | 职责 |
+| --- | --- | --- |
+| [gpu_model_runner.py](../../../vllm/vllm/v1/worker/gpu_model_runner.py) | `GPUModelRunner.load_model` | 按 `load_config` 取加载器并记录加载显存与耗时 |
+| [base_loader.py](../../../vllm/vllm/model_executor/model_loader/base_loader.py) | `BaseModelLoader.load_model` | 编排“上下文构造 → `load_weights` → 后处理 → `eval()`”模板 |
+| [default_loader.py](../../../vllm/vllm/model_executor/model_loader/default_loader.py) | `DefaultModelLoader._prepare_weights`、`load_weights` | 发现本地分片、过滤冗余文件、驱动流式装载与缺失检查 |
+| [weight_utils.py](../../../vllm/vllm/model_executor/model_loader/weight_utils.py) | `safetensors_weights_iterator` | 通过 `safe_open` 按需逐张量产出 `(name, tensor)` |
 
-## 3. 实现分析
+## 3. 主干机制与关键代码
 
-### 3.1 选择 loader，不直接在 Runner 中读取每个参数
+### 3.1 Runner 通过注册表解耦加载策略，并包裹显存与耗时统计
+
+`GPUModelRunner.load_model()` 不直接碰文件系统，而是根据 `load_config` 从注册表获取对应 loader（`auto`/`hf`/`safetensors` 均路由至 `DefaultModelLoader`），并用 `DeviceMemoryProfiler` 记录模型权重占用的显存增量：
 
 ```python
 # 文件：vllm/v1/worker/gpu_model_runner.py
@@ -35,13 +36,11 @@ with DeviceMemoryProfiler() as m:
     )
 ```
 
-get_model_loader 按 load_format 查注册表。auto/hf/safetensors 等可映射到同一个 DefaultModelLoader，但其内部文件策略仍有区别。
+`BaseModelLoader.load_model()` 随后在目标 `dtype/device` 上下文中依次执行 `initialize_model()`、子类 `load_weights()`、共用后处理 `process_weights_after_loading()`，最后返回 `model.eval()`。
 
-BaseModelLoader.load_model 在目标 dtype/device 上下文中调用 initialize_model，再调用自身 load_weights，之后执行共用后处理，最后返回 model.eval()。构造算法与参数写入算法到各自接口为止。
+### 3.2 `_prepare_weights` 按格式匹配并用分片索引过滤重复文件
 
-### 3.2 本地文件发现与分片过滤
-
-_prepare_weights 先判断本地目录。主线直接使用该目录，按 load_format 生成允许的文件模式；显式 safetensors 分支是：
+本地 `safetensors` 路径先锁定 `*.safetensors` 模式，若目录中存在 `model.safetensors.index.json`，只保留索引登记的分片文件，避免把目录里并存的 consolidated 与 sharded 权重重复读两遍：
 
 ```python
 # 文件：vllm/model_executor/model_loader/default_loader.py
@@ -57,15 +56,9 @@ elif (
     allow_patterns = ["*.safetensors"]
 ```
 
-随后从模式列表找到候选文件；有 safetensors 索引时，过滤索引之外的重复文件，避免把 consolidated 和 sharded 两套相同权重同时加载。无权重文件时抛错，不继续返回一个空模型。
+### 3.3 `safetensors` 流式逐张量产出，再由 `model.load_weights` 消费并校验完整性
 
-远端下载、ModelScope、PT、npcache 和特殊 loader 只是可替换来源，不在本地 safetensors 主线展开。auto 在本地代码中还检测 Mistral 格式，不能简单理解为“始终直接选第一份 safetensors”。
-
-### 3.3 迭代文件内容，按需选择读取策略
-
-_get_weights_iterator 先调用 _prepare_weights。普通 safetensors 路径选择 safetensors_weights_iterator；多线程、fastsafetensors 等属于其他读取分支。
-
-默认 safe_open 分支逐个交出条目：
+默认的 `safetensors_weights_iterator()` 借 `safe_open` 按 key 逐个产出张量（支持在 MoE 等场景跳过不属于本卡的专家权重），再经 `get_all_weights()` 喂给 `model.load_weights()`：
 
 ```python
 # 文件：vllm/model_executor/model_loader/weight_utils.py
@@ -79,12 +72,6 @@ with safe_open(st_file, framework="pt") as f:
         param = f.get_tensor(name)
         yield name, param
 ```
-
-具体使用 mmap、eager 或预取取决于 safetensors_load_strategy。逐项迭代不等于所有策略都只占用一个 tensor 的内存，也不保证文件中的 tensor 已经是 GPU 参数对象。
-
-Source.prefix 在迭代器输出端附加到名称；get_all_weights 先读取主来源，再依次读取模型声明的 secondary_weights。普通单来源模型不走后者。
-
-### 3.4 模型负责消费参数流
 
 ```python
 # 文件：vllm/model_executor/model_loader/default_loader.py
@@ -100,27 +87,33 @@ logger.info_once(
 )
 ```
 
-model.load_weights 返回已装载参数集合或实现约定的结果。DefaultModelLoader 对支持跟踪的非量化模型默认检查缺失参数；是否允许忽略某些权重由模型规则决定，不能把未知名字一律静默跳过。
+装载完成后，`DefaultModelLoader` 对可跟踪的非量化模型默认检查是否有缺失未装载参数，防止静默带着随机未初始化权重上线。
 
-## 4. 最小推演：本地两个分片
+## 4. 容易误解的点
 
-```text
-目录：model-00001-of-00002.safetensors
-      model-00002-of-00002.safetensors
-      model.safetensors.index.json
-    → 按格式发现候选文件，并按索引过滤
-    → 迭代输出 (name_1, tensor_1)、(name_2, tensor_2)…
-    → model.load_weights 消费同一参数流
-    → 返回加载跟踪结果，交给共用后处理
-```
+- **迭代产出的 `(name, tensor)` 不是模型里的 `nn.Parameter`**：它只是从磁盘读取出的源张量，需要经 `model.load_weights()` 映射、切片并 `copy_` 到目标 GPU 参数中，随后即可释放。
+- **`load_format="auto"` 不等价于“直接读第一个 safetensors”**：`auto` 在本地源码中还会额外探测 Mistral 等特殊格式分支；排查格式差异时应显式指定 `load_format="safetensors"`。
+- **逐项迭代 ≠ 内存峰值恒等于单个张量**：底层实际走 `mmap`、eager 预读还是多线程预取取决于 `safetensors_load_strategy`，不同策略在启动速度与宿主机页缓存占用之间权衡不同。
+- **跳过权重必须由规则显式声明**：未知权重名或缺失参数不会一律静默忽略，`should_skip_weight` 仅跳过明确无关的专家或规则允许项。
 
-本篇在装载调用处结束，不继续展开 qkv 融合或参数拷贝。
+## 5. 性能视角与自测
 
-## 5. 设计原因与自测
+- **流式迭代器 + `safetensors` 零反序列化开销大幅压低冷启动内存与耗时**：传统 `torch.load`（pickle）需要先把整个分片读入并反序列化进 CPU 堆内存，容易撑爆容器内存限额；`safetensors` 基于 mmap 直接按偏移定位单个张量字节，逐个拷进 GPU 后即丢弃引用，极大降低宿主机 RAM 峰值。
+- **源端提前过滤（`should_skip_weight`）避免无效磁盘 I/O**：在大规模 MoE + EP 部署中，每个 rank 只持有部分专家，迭代器在 `get_tensor()` 之前直接跳过非本地专家，省下成倍的磁盘读带宽与 PCIe 搬运。
+- **可插拔 loader 面向 70B+ 超大模型冷启动优化**：把文件读取抽象为 `get_model_loader()`，让生产环境可无缝切到 `fastsafetensors`（GDS / 异步多线程预取）或 `runai_streamer`，无需改动任何模型代码即可把数分钟冷启动压到十几秒。
 
-- load_format 与模型 architectures 为什么是不同的选择？
-- 分片索引在过滤哪些文件，为什么不能将目录里所有权重文件都读一遍？
-- `(name, tensor)` 与模型中的 Parameter 是同一个对象吗？
-- 本地显式 safetensors 与 auto 有什么区别？
+**自测思考：**
+1. 如果一个本地模型目录里同时放了 `model.safetensors` 和 `model-00001-of-00002.safetensors` + `index.json`，vLLM 靠什么避免把权重重复加载两遍？
+2. 为什么 `safetensors_weights_iterator` 要在 `f.get_tensor(name)` 之前调用 `should_skip_weight()`？
+3. 在评估大模型服务弹性扩容（Autoscaling）速度时，为什么权重加载器（`safetensors` vs `fastsafetensors`）往往是冷启动第一瓶颈？
 
-[章节目录](../README.md) · [本章概览](../Overview.md)
+<details>
+<summary>参考答案</summary>
+
+1. **优先读取分片索引文件过滤文件列表**：`_prepare_weights()` 发现目录中存在 `model.safetensors.index.json` 时，只保留索引文件 `weight_map` 中明确登记的分片文件路径，自动忽略同目录下冗余的 consolidated 单文件（或其他未索引文件），避免同一参数被重复读取两遍。
+2. **在真正触发磁盘 I/O 与内存映射拷贝前跳过无关张量**：`f.keys()` 只读取 safetensors 极小的 JSON 头部元数据，几乎零开销；而 `f.get_tensor(name)` 会实际访问磁盘页并创建 Tensor。在大规模 MoE + EP 部署中，提前调用 `should_skip_weight()` 过滤掉非本地专家权重，可直接省掉成倍的磁盘读带宽与 PCIe 搬运。
+3. **超大权重体积叠加单线程/页缓存瓶颈主导冷启动时长**：一个 70B FP16 模型约 140 GB、DeepSeek-R1 级 MoE 更达数百 GB；默认顺序加载受单线程读盘、操作系统页缓存抖动与 H2D 拷贝串行化限制，耗常常达数十秒至数分钟（远超模型构造与显存探测）。改用 `fastsafetensors`（多线程异步预取 / GPUDirect Storage）或流式加载器可直接把 I/O 吞吐打满硬件上限，大幅缩短弹性扩容就绪时间。
+
+</details>
+
+[章节目录](../README.md) · [上一篇：Worker 与模型构造](01-Worker-and-Model-Construction.md) · [下一篇：权重映射与后处理](03-Weight-Mapping-and-Postprocessing.md)

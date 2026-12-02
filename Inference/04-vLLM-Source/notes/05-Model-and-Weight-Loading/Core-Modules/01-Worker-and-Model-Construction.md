@@ -1,33 +1,31 @@
 # 01 · Worker 与模型构造
 
-## 1. 职责与边界
+## 1. 核心问题与设计动机
 
-本篇负责本地设备和 Runner 的建立，以及模型配置到 nn.Module 实例的转换。到模型对象与参数容器存在为止；checkpoint 的读取与参数填充值由后两篇负责。
+Hugging Face 的通用模型类面向训练与研究灵活性，缺少融合线性层、PagedAttention 接口、自定义量化方法与张量并行切分钩子；同时，如果在 CUDA 上下文尚未初始化前拍显存基线，后续预算计算就会漏算驱动与通信框架的底噪显存。
 
-单卡主线也调用设备/通信环境初始化接口，本篇不展开进程组和跨 rank 拓扑。外部 Executor 如何创建并调用 Worker 属于 02/10 的接口组织，不在这里重讲。
+`Worker.init_device()` 先就位设备环境与基线快照并创建 `GPUModelRunner`，再由 `ModelRegistry` 和 `initialize_model()` 在统一配置上下文中实例化 vLLM 专用模型空壳。本篇以 `VllmConfig` 为输入，止于模型实例与参数容器创建完成；权重读取与参数写入归 02、03。
 
-## 2. 源码定位与关键对象
+## 2. 核心数据结构与源码入口
 
-| 文件 | 重点 |
+| 文件 | 类 / 函数 | 职责 |
+| --- | --- | --- |
+| [gpu_worker.py](../../../vllm/vllm/v1/worker/gpu_worker.py) | `Worker.init_device` | 绑定 CUDA 设备、拍摄初始显存快照并构造 `GPUModelRunner` |
+| [model_loader/utils.py](../../../vllm/vllm/model_executor/model_loader/utils.py) | `_get_model_architecture`、`initialize_model` | 解析架构类、注入量化配置并在统一上下文中实例化模型 |
+| [models/registry.py](../../../vllm/vllm/model_executor/models/registry.py) | `_ModelRegistry.resolve_model_cls` | 按架构名与 `model_impl` 路由到对应 vLLM 模型类 |
+
+| 关键对象 | 层次与作用 |
 | --- | --- |
-| [gpu_worker.py](../../../vllm/vllm/v1/worker/gpu_worker.py) | Worker.init_device |
-| [model_loader/utils.py](../../../vllm/vllm/model_executor/model_loader/utils.py) | get_model_architecture、initialize_model |
-| [models/registry.py](../../../vllm/vllm/model_executor/models/registry.py) | _ModelRegistry.resolve_model_cls |
+| `model_config.hf_config` | 模型结构元数据（层数、头数、架构名），不含权重数值 |
+| `model_class` | 注册表解析得到的 vLLM `nn.Module` 实现类 |
+| `model` | 构造得到的空参数容器实例，等待加载器填充权重 |
+| `self.model_runner` | Worker 持有的执行与资源管理载体（主线为 V1 `GPUModelRunner`） |
 
-| 对象 | 区别 |
-| --- | --- |
-| model_config.hf_config | 模型结构与架构名等元数据，不是模型权重 |
-| model_class | 由注册表解析的实现类 |
-| model | 调用模型构造函数得到的实例 |
-| self.model_runner | Worker 选择的资源与执行对象，和 model 不是一层 |
+## 3. 主干机制与关键代码
 
-## 3. 实现分析
+### 3.1 先就位 CUDA 环境再拍初始快照，确保总显存预算口径准确
 
-### 3.1 准备设备与初始快照
-
-Worker.init_device 选择本地 CUDA 设备、检查 dtype，调用通信环境初始化，然后设置随机种子、清理缓存并记录初始显存快照。顺序保证已建立的设备环境在探测基准中可见。
-
-快照与预算的持有位置是：
+`Worker.init_device()` 完成设备选择、dtype 检查、通信环境初始化、种子设置和缓存清理后，第一时间拍摄 `init_snapshot` 并算出整进程允许使用的 `requested_memory`，随后实例化 V1 `GPUModelRunner`：
 
 ```python
 # 文件：vllm/v1/worker/gpu_worker.py
@@ -38,10 +36,6 @@ Worker.init_device 选择本地 CUDA 设备、检查 dtype，调用通信环境�
 self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
 self.requested_memory = request_memory(init_snapshot, self.cache_config)
 ```
-
-本篇只说明这些字段在哪里准备；request_memory 的预算口径由 Core 04 唯一展开。
-
-固定配置选择 V1 GPUModelRunner：
 
 ```python
 # 文件：vllm/v1/worker/gpu_worker.py
@@ -55,11 +49,9 @@ from vllm.v1.worker.gpu_model_runner import (
 self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
 ```
 
-构造 Runner 并不等于已经加载 checkpoint；model 的加载接口稍后单独调用。
+### 3.2 注册表按 `architectures` 解析受支持的 vLLM 实现类，并缓存类解析结果
 
-### 3.2 架构解析选择实现类
-
-get_model_architecture 调用注册表前，读取 HF 配置中的 architectures：
+`_get_model_architecture()` 从 `hf_config.architectures` 读取架构列表，交由注册表按 `model_impl` 解析出专用实现类（未原生支持的架构才可能回退 Transformers 后端），外部包装函数按配置键缓存解析得到的类引用：
 
 ```python
 # 文件：vllm/model_executor/model_loader/utils.py
@@ -77,11 +69,9 @@ def _get_model_architecture(model_config: ModelConfig) -> tuple[type[nn.Module],
     )
 ```
 
-注册表按 model_impl 和受支持架构解析实现，必要时可选择 Transformers 后端；不能把这条路径一概写成 AutoModelForCausalLM.from_pretrained。主线选择受支持的 vLLM 普通生成模型。
+### 3.3 `initialize_model` 通过 `set_current_vllm_config` 统一注入全局配置上下文
 
-get_model_architecture 还按模型、runner/convert 类型、model_impl 与 architectures 等构成的键缓存解析结果。它缓存的是类解析，不是整个模型实例或权重。
-
-### 3.3 在统一配置上下文中构造模型
+新式模型类只需接收 `(vllm_config, prefix)` 两个参数，并在 `set_current_vllm_config(...)` 上下文中构建所有子层，使底层 Attention、量化方法与编译追踪自动感知当前配置与层路径前缀：
 
 ```python
 # 文件：vllm/model_executor/model_loader/utils.py
@@ -106,26 +96,30 @@ if "vllm_config" in all_params and "prefix" in all_params:
         return model
 ```
 
-模型类接收 vllm_config 与 prefix。prefix 用于模块命名上下文；当前 dtype/device 上下文由加载模板设置，模型构造在其中创建层和参数。
+## 4. 容易误解的点
 
-源码还兼容旧式构造签名，本篇沿新式签名，不逐个推导兼容参数。量化参数布局和跨 rank 参数切分也不在主线展开。
+- **构造 `GPUModelRunner` ≠ 已加载权重**：Runner 创建后模型尚未实例化，权重加载由后续独立的 `load_model()` 触发。
+- **架构解析缓存 ≠ 共享模型权重**：`get_model_architecture()` 缓存的是“配置键 → Python 模型类”的映射，避免重复导入模块，绝不会让多个引擎复用同一份权重张量。
+- **vLLM 构造模型不是调用 `AutoModelForCausalLM.from_pretrained`**：原生受支持模型会实例化 vLLM 自己重写的类（内置融合层与 PagedAttention 接线），且参数容器创建时默认在目标 `device/dtype` 上下文中直接分配，不先在 CPU 随机初始化再搬移。
 
-## 4. 最小推演：配置到实例
+## 5. 性能视角与自测
 
-```text
-给定 HF architectures=[某个受支持的 CausalLM 架构]
-    → registry 返回实现类 C
-    → initialize_model 在当前配置/device/dtype 上下文调用 C(...)
-    → 得到模块实例 M，拥有各层参数容器
-```
+- **直接在目标 `device/dtype` 构造空壳避免冷启动双倍开销**：传统框架常先在 CPU 上以 FP32 初始化参数再 `.to(dtype).cuda()`，对 70B 模型意味着 280 GB CPU 内存峰值与漫长初始化；vLLM 在加载模板设置的目标设备/精度上下文中直接构造参数容器，省去冗余初始化与类型转换。
+- **上下文透传 `prefix` 是编译与 Attention 静态绑定的前提**：通过 `set_current_vllm_config(..., prefix=prefix)`，每个 Attention 层在实例化瞬间就能将自己的唯一层名注册到 `static_forward_context`，支撑后续 `bind_kv_cache` 与 `torch.compile` 零动态查找。
+- **基线快照时机决定了 KV 显存预算的精准度**：在 CUDA 上下文建立后立即拍 `init_snapshot`，既把驱动底噪排除出误算，又在总显存不足 `requested_memory` 时快速失败。
 
-此时不能仅凭参数对象存在断言 checkpoint 已写入。下一道加载接口消费的就是这个 M。
+**自测思考：**
+1. 为什么 vLLM 要自己维护一套 `ModelRegistry` 重写主流开源模型，而不是直接复用 Hugging Face `transformers` 的模型类？
+2. `get_model_architecture()` 的缓存命中时省掉了什么开销？它能让第二个引擎跳过权重读取吗？
+3. 为什么 `initialize_model()` 要在 `set_current_vllm_config(..., prefix=prefix)` 上下文里构造模型？
 
-## 5. 设计原因与自测
+<details>
+<summary>参考答案</summary>
 
-- 架构解析缓存能否让第二个引擎直接复用第一个引擎的权重？
-- Worker、Runner、model 分别是什么层次的对象？
-- HF config 与 checkpoint 各提供什么？
-- 模型类为什么接收统一的 vllm_config 与 prefix？
+1. **推理级算子融合、PagedAttention 接线与并行/量化钩子无法靠通用训练类获得**：HF `transformers` 面向研究与训练灵活性，线性层分散、依赖常规动态 KV 拼接，缺少 `QKVParallelLinear` / `MergedColumnParallelLinear` 等融合+TP 切分层、缺少静态 `Attention` 注册与量化 `quant_method` 钩子。vLLM 重写模型类正是为了把融合 GEMM、PagedAttention、量化和 `torch.compile` 静态化直接织入网络结构。
+2. **仅省掉重复解析架构与动态导入 Python 模块的开销，绝不会跳过权重读取**：缓存保存的是“配置键 → 模型 `nn.Module` 类对象”的映射，避免重复扫描注册表与 `importlib` 加载大文件；每个新引擎依然会独立实例化空壳并从磁盘加载各自的 GPU 权重张量。
+3. **让深层子模块零显式透传即可拿到配置并完成静态层名注册**：通过线程局部的 `set_current_vllm_config(..., prefix=prefix)`，每一层 `Attention`、量化线性层和编译子图在 `__init__` 期间都能直接读取全局 `VllmConfig`，并把自己的唯一层路径名注册到 `static_forward_context`，为后续 `bind_kv_cache` 和编译图追踪建立静态映射。
 
-[章节目录](../README.md) · [本章概览](../Overview.md)
+</details>
+
+[章节目录](../README.md) · [本章概览](../Overview.md) · [下一篇：权重文件与加载流程](02-Weight-Files-and-Loading.md)

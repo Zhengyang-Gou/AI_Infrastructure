@@ -1,219 +1,78 @@
 # 02 · 离线推理流程编排
 
-本篇跟踪 `OfflineInferenceMixin`：如何将一批 prompts 和参数对齐、逐条提交，再持续收集最终结果。
+## 1. 核心问题与设计动机
 
-## 1. 职责与边界
+离线推理常一次性传入数百至数千条长短不一的 prompts，面临四个典型工程问题：输入与参数单条/批量形态混杂、整批全部分词完再提交会让 GPU 长时间空等、提交到一半某条输入报错容易泄漏已入队请求、以及 Continuous Batching 必然导致短输出比长输出先完成而打乱顺序。
 
-**本篇负责：** 请求数量与参数对齐、逐条提交、提交异常回收、最终收集与排序。
+`OfflineInferenceMixin` 通过“参数浅广播对齐 + 生成器逐条渲染提交 + 异常内部 ID 全量回滚 + 按外部 ID 排序恢复”统一解决上述问题。本篇以用户批量 prompts 与参数为输入，止于调用 `LLMEngine` 的 `add_request`/`step`/`abort_request` 并返回有序结果列表；分词、参数校验与解码分属第 03、04、06 篇。
 
-**终点：** 把预处理、LLMEngine.add_request/step/abort_request 当作接口；不展开分词、请求校验、内部 ID 和解码。
+## 2. 核心数据结构与源码入口
 
-`OfflineInferenceMixin` 提供离线推理流程方法，由 `LLM` 继承。它使用 `LLM` 上的 renderer、引擎和计数器，把不同任务的公共提交与收集逻辑串起来。
-
-```text
-_run_completion
-├─ _add_completion_requests
-│  ├─ 统一输入与逐请求参数
-│  └─ _render_and_add_requests
-│     ├─ 消费生成器：预处理一条输入
-│     └─ _add_request：设置输出模式、分配 ID、提交
-└─ _run_engine
-   └─ 重复 step → 收集 finished → 恢复输入顺序
-```
-
-这里的“批量”是用户提交的一批请求。GPU 每轮实际执行哪些请求，由核心调度器决定。
-
-## 2. 源码定位与关键状态
-
-| 文件 | 类或作用域 | 重点函数 |
+| 文件 | 类 / 函数 | 职责 |
 | --- | --- | --- |
-| [entrypoints/offline_utils.py](../../../vllm/vllm/entrypoints/offline_utils.py) | `OfflineInferenceMixin` | `_run_completion`、`_params_to_seq`、`_add_completion_requests`、`_render_and_add_requests`、`_add_request`、`_run_engine` |
-| [renderers/inputs/preprocess.py](../../../vllm/vllm/renderers/inputs/preprocess.py) | 模块级函数 | `prompt_to_seq` |
+| [offline_utils.py](../../../vllm/vllm/entrypoints/offline_utils.py) | `OfflineInferenceMixin` | `_run_completion`、`_add_completion_requests`、`_render_and_add_requests`、`_add_request`、`_run_engine` |
+| [preprocess.py](../../../vllm/vllm/renderers/inputs/preprocess.py) | `prompt_to_seq` | 将单条字符串/字典/Token 列表统一包装为请求序列 |
 
-`request_counter` 是跨调用的入口计数器；`added_request_ids` 只记录当前提交过程中已经成功添加的内部 ID；`outputs` 只收集本次等待循环取到的完成结果。三者的用途和生命周期不同。
+| 状态变量 | 生命周期与用途 |
+| --- | --- |
+| `self.request_counter` | 跨调用递增，分配 `"0"`、`"1"` 等外部数字字符串 ID，支撑最终排序 |
+| `added_request_ids` | 单次提交期局部变量，保存已成功的**内部 ID**，用于异常整体回滚 |
+| `RequestOutputKind.FINAL_ONLY` | 离线提交前写入采样参数，禁止中间 step 构造无用用户结果对象 |
+| `outputs` | 单次 `_run_engine` 收集列表，仅吸纳 `output.finished` 的最终结果 |
 
-## 3. 实现分析
+## 3. 主干机制与关键代码
 
-### 3.1 _run_completion：先提交，再收集
+### 3.1 用浅广播对齐参数，借惰性生成器让渲染与提交逐条交替
 
-```python
-# 文件：vllm/entrypoints/offline_utils.py
-# 类：OfflineInferenceMixin
-# 函数：_run_completion
-# 源码范围：L326–L349（连续节选）
-def _run_completion(
-    self,
-    prompts: PromptType | Sequence[PromptType],
-    params: SamplingParams
-    | PoolingParams
-    | Sequence[SamplingParams | PoolingParams],
-    output_type: type[_O],
-    *,
-    use_tqdm: bool | Callable[..., tqdm] = True,
-    lora_request: Sequence[LoRARequest] | LoRARequest | None = None,
-    priority: list[int] | None = None,
-    tokenization_kwargs: dict[str, Any] | None = None,
-    mm_processor_kwargs: dict[str, Any] | None = None,
-):
-    self._add_completion_requests(
-        prompts=prompts,
-        params=params,
-        use_tqdm=use_tqdm,
-        lora_request=lora_request,
-        priority=priority,
-        tokenization_kwargs=tokenization_kwargs,
-        mm_processor_kwargs=mm_processor_kwargs,
-    )
-    return self._run_engine(use_tqdm=use_tqdm, output_type=output_type)
-```
-
-对入口调用线程而言，两步有明确先后顺序：先完成本次逐条提交，再进入结果收集。本篇不讨论客户端内部何时驱动核心。
-
-### 3.2 将输入与参数对齐
-
-`prompt_to_seq` 先把单个字符串、字典或一条 Token ID 列表包装成请求序列；已经是请求序列的输入继续保留批量形式。
-
-```python
-# 文件：vllm/entrypoints/offline_utils.py
-# 类：OfflineInferenceMixin
-# 函数：_params_to_seq
-# 源码范围：L242–L256（连续节选）
-def _params_to_seq(
-    self,
-    params: _P | Sequence[_P],
-    num_requests: int,
-) -> Sequence[_P]:
-    if isinstance(params, Sequence):
-        if len(params) != num_requests:
-            raise ValueError(
-                f"The lengths of prompts ({num_requests}) "
-                f"and params ({len(params)}) must be the same."
-            )
-
-        return params
-
-    return [params] * num_requests
-```
-
-一份参数对象可广播给所有输入；参数序列则必须与输入数量一致。广播使用 `[params] * num_requests`，各项引用同一对象，并没有在这一层克隆。请求执行参数的克隆发生在 `InputProcessor` 中。LoRA 参数和优先级也在此完成数量对齐。
-
-```python
-# 文件：vllm/entrypoints/offline_utils.py
-# 类：OfflineInferenceMixin
-# 函数：_add_completion_requests
-# 源码范围：L303–L324（连续节选）
-seq_prompts = prompt_to_seq(prompts)
-seq_params = self._params_to_seq(params, len(seq_prompts))
-seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_prompts))
-seq_priority = self._priority_to_seq(priority, len(seq_prompts))
-
-return self._render_and_add_requests(
-    prompts=(
-        self._preprocess_cmpl_one(
-            prompt,
-            tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        for prompt in maybe_tqdm(
-            seq_prompts,
-            use_tqdm=use_tqdm,
-            desc="Rendering prompts",
-        )
-    ),
-    params=seq_params,
-    lora_requests=seq_lora_requests,
-    priorities=seq_priority,
-)
-```
-
-传给 `_render_and_add_requests` 的 `prompts` 是生成器。循环每取出一项，才调用一次 `_preprocess_cmpl_one`，随后立即提交这一条输入；因此预处理和提交在入口侧逐条交替发生。
-
-### 3.3 逐条提交与异常回收
-
-```python
-# 文件：vllm/entrypoints/offline_utils.py
-# 类：OfflineInferenceMixin
-# 函数：_render_and_add_requests
-# 源码范围：L523–L550（连续节选）
-def _render_and_add_requests(
-    self,
-    prompts: Iterable[EngineInput],
-    params: Sequence[SamplingParams | PoolingParams],
-    *,
-    lora_requests: Sequence[LoRARequest | None] | None = None,
-    priorities: Sequence[int] | None = None,
-) -> list[str]:
-    added_request_ids: list[str] = []
-
-    try:
-        for i, prompt in enumerate(prompts):
-            request_id = self._add_request(
-                prompt,
-                params[i],
-                lora_request=self._resolve_mm_lora(
-                    prompt,
-                    None if lora_requests is None else lora_requests[i],
-                ),
-                priority=0 if priorities is None else priorities[i],
-            )
-            added_request_ids.append(request_id)
-    except Exception as e:
-        if added_request_ids:
-            self.llm_engine.abort_request(added_request_ids, internal=True)
-        raise e
-
-    return added_request_ids
-```
-
-成功添加的请求 ID 被逐条保存。如果后续某条预处理或提交抛出异常，这个函数会取消已经添加成功的请求，再把异常交还调用者。
-
-这里使用 `internal=True`：`LLMEngine.add_request` 返回的是经过内部标识处理后的 ID。普通文本下 `_resolve_mm_lora` 会返回传入的 LoRA 配置；多模态适配器选择是扩展分支。
-
-### 3.4 设置 FINAL_ONLY，分配外部 ID
+`_run_completion()` 先调用 `_add_completion_requests()`，再用 `_run_engine()` 收集结果。对齐阶段 `prompt_to_seq` 与 `_params_to_seq` 将单条输入或单份参数归一化为等长序列（广播直接用 `[params] * num_requests` 复制引用，零深拷贝，克隆留到 `InputProcessor`）。紧接着构造**生成器表达式** `(self._preprocess_cmpl_one(p, ...) for p in seq_prompts)` 传入 `_render_and_add_requests()`，使消费循环每渲染完一条就立刻调用 `_add_request()` 投入引擎，无需等待整批分词结束。
 
 ```python
 # 文件：vllm/entrypoints/offline_utils.py
 # 类：OfflineInferenceMixin
 # 函数：_add_request
-# 源码范围：L552–L571（连续节选）
-def _add_request(
-    self,
-    prompt: EngineInput,
-    params: SamplingParams | PoolingParams,
-    lora_request: LoRARequest | None = None,
-    priority: int = 0,
-) -> str:
-    if isinstance(params, SamplingParams):
-        # We only care about the final output
-        params.output_kind = RequestOutputKind.FINAL_ONLY
+# 源码范围：L559–L571（连续节选）
+if isinstance(params, SamplingParams):
+    # We only care about the final output
+    params.output_kind = RequestOutputKind.FINAL_ONLY
 
-    request_id = str(next(self.request_counter))
+request_id = str(next(self.request_counter))
 
-    return self.llm_engine.add_request(
-        request_id,
-        prompt,
-        params,
-        lora_request=lora_request,
-        priority=priority,
-    )
+return self.llm_engine.add_request(
+    request_id,
+    prompt,
+    params,
+    lora_request=lora_request,
+    priority=priority,
+)
 ```
 
-这段实现直接修改传入 `SamplingParams.output_kind`，没有先克隆，因此共享参数对象也会受到这个修改。它要求离线生成只返回最终 `RequestOutput`；内部仍持续生成与处理 Token。
+### 3.2 记录每次返回的内部 ID，中途任意失败即全量回滚
 
-计数器产生的字符串如 `"0"`、`"1"` 是入口分配的外部请求 ID。进入 `LLMEngine` 后，还会生成供核心和状态表使用的内部 ID。内部 ID 的生成算法由第 04 篇负责，本篇只保存提交接口返回的 ID。
+`_render_and_add_requests()` 遍历生成器，把每次 `self._add_request()` 返回的**内部请求 ID** 追加到 `added_request_ids`。如果第 `k` 条在渲染或参数校验中抛异常，`except` 分支立即以 `internal=True` 批量撤销前 `k-1` 条已入队请求，防止僵尸请求滞留核心消耗显存与算力，随后重抛原异常。
 
-### 3.5 等待循环：完成后收集，最后排序
+```python
+# 文件：vllm/entrypoints/offline_utils.py
+# 类：OfflineInferenceMixin
+# 函数：_render_and_add_requests
+# 源码范围：L544–L550（连续节选）
+        added_request_ids.append(request_id)
+except Exception as e:
+    if added_request_ids:
+        self.llm_engine.abort_request(added_request_ids, internal=True)
+    raise e
 
-下面只截取结果收集主线，进度条与速度统计留在原文件：
+return added_request_ids
+```
+
+### 3.3 收集循环只看引擎未完成状态，结束后按整型外部 ID 恢复顺序
+
+`_run_engine()` 持续循环直到 `has_unfinished_requests()` 为假：每轮调用 `LLMEngine.step()`，仅收集 `output.finished` 的完成项（进度条按完成 token 动态估算吞吐）。全部收齐后，因为输出处理已把 `output.request_id` 还原为外部数字字符串，最终用 `sorted(outputs, key=lambda x: int(x.request_id))`（L626）恢复原始输入顺序。
 
 ```python
 # 文件：vllm/entrypoints/offline_utils.py
 # 类：OfflineInferenceMixin
 # 函数：_run_engine
-# 源码范围：L591–L599（连续节选）
-outputs: list[_O] = []
-total_in_toks = 0
-total_out_toks = 0
+# 源码范围：L594–L599（连续节选）
 while self.llm_engine.has_unfinished_requests():
     step_outputs = self.llm_engine.step()
     for output in step_outputs:
@@ -222,38 +81,31 @@ while self.llm_engine.has_unfinished_requests():
             outputs.append(output)  # type: ignore[arg-type]
 ```
 
-`LLMEngine.step()` 可以返回空列表；例如 `FINAL_ONLY` 模式下，当前处理到的请求还未完成。循环继续与否依据引擎的未完成状态，不能由“本轮没有用户输出”推断执行已经结束。
+## 4. 容易误解的点
 
-收集结束后，函数使用外部请求 ID 恢复输入顺序：
+- **`_add_request` 会就地修改调用方传入的 `SamplingParams`**：由于广播复用同一对象且未先克隆，设置 `params.output_kind = RequestOutputKind.FINAL_ONLY` 会直接改动用户手里的参数对象；若后续复用同一对象做流式推理需注意重置。
+- **离线“批量提交”不等于 GPU 单次全批一起算**：这里只是把整批请求喂给引擎，每轮实际合批哪些请求完全由核心调度器依据 KV 容量与 token 预算动态决定。
+- **`LLMEngine.step()` 返回空列表不表示推理已结束**：在 `FINAL_ONLY` 模式下，只要本轮没有请求恰好结束就会返回 `[]`，退出条件必须依赖 `has_unfinished_requests()`。
+- **回滚用的是内部 ID，排序用的是外部 ID**：`LLMEngine.add_request` 返回内部 ID（带随机后缀）用于精准 `abort_request(..., internal=True)`；而最终 `RequestOutput.request_id` 已恢复为 `"0"`、`"1"` 外部 ID，因此可直接 `int()` 排序（仅适用于离线递增计数器）。
 
-```python
-# 文件：vllm/entrypoints/offline_utils.py
-# 类：OfflineInferenceMixin
-# 函数：_run_engine
-# 源码范围：L626–L626（连续节选）
-return sorted(outputs, key=lambda x: int(x.request_id))
-```
+## 5. 性能视角与自测
 
-`RequestOutput.request_id` 已由输出处理恢复为外部 ID，所以这里可转换为整数排序。这个实现依赖 `LLM` 离线入口使用递增数字 ID，不能直接推广成所有 API 的通用请求排序算法。
+- **生成器流水线让 CPU 渲染与 GPU Prefill 重叠**：在默认多进程架构下，第 1 条 prompt 刚经生成器渲染并提交，后台 `EngineCoreProc` 立刻就能开始 GPU 计算，而不必傻等全部数千条 prompt 分词完成。这一设计大幅缩短大批量离线任务的冷启动空窗和总墙钟时间。
+- **强制 `FINAL_ONLY` 消除海量短命 Python 对象分配**：离线生成若每轮都为成百上千条活跃请求构造中间 `RequestOutput` 与 `CompletionOutput`，会产生巨大的对象分配和 GC 压力；推迟到完成瞬间一次性构造，把入口侧 CPU 开销降到最低。
+- **单线程同步渲染在超长 Prompt 下的喂料限制**：虽然生成器启动早，但入口线程仍需同步跑完整个提交循环才会进入 `_run_engine()` 消费输出；如果某批包含极长文本或重度多模态输入，同步渲染速率慢于 GPU 消费速率时仍可能出现 GPU 欠饱和。
 
-## 4. 手工推演：B 比 A 更早完成
+**自测思考：**
+1. 如果把 `_add_completion_requests` 里的生成器表达式改成列表推导式 `[self._preprocess_cmpl_one(...) for ...]`，在多进程离线推理 10,000 条长 Prompt 时会对 GPU 利用率曲线造成什么影响？
+2. 为什么 `_render_and_add_requests` 异常回滚时必须传 `internal=True`，而末尾 `_run_engine` 排序时却能直接对 `output.request_id` 调用 `int()`？
+3. 在 `_run_engine` 中，`FINAL_ONLY` 已经保证只返回完成结果，为什么源码依然保留 `if output.finished:` 判断？
 
-```text
-输入顺序：A、B
-入口外部 ID：A="0"，B="1"
+<details>
+<summary>参考答案</summary>
 
-提交 A → 提交 B → 进入收集循环
-某轮：B 完成，收集 RequestOutput("1")
-后续：A 完成，收集 RequestOutput("0")
-排序：返回 [A 的结果，B 的结果]
-```
+1. **出现明显的前期 GPU 零利用率空窗**：列表推导式会强制先把 10,000 条长 Prompt 全部在 CPU 上串行 tokenize 完，期间核心进程收不到任何请求、GPU 长时间闲置在 0%，直到预处理全部结束才突然涌入；而生成器表达式让第 1 条渲染完立刻入队，后台核心马上开始 GPU Prefill，与剩余 9,999 条的 CPU 渲染重叠。
+2. **内外 ID 所处边界不同**：`LLMEngine.add_request()` 返回并记入 `added_request_ids` 的是带 8 位随机后缀的**内部 ID**，因此回滚必须传 `internal=True` 跳过外部 ID 映射；而最终 `RequestOutput.request_id` 在输出阶段已还原为离线计数器分配的外部数字字符串（`"0"`, `"1"`, ...），所以可直接 `int()` 排序。
+3. **防御性契约与复用兼容**：`_run_engine` 是通用收集循环（也服务于 `wait_for_completion` 或可能绕过 `_add_request`、未设 `FINAL_ONLY` 的其他提交方式），加上 `if output.finished:` 确保即使收到中间态 `RequestOutput` 也不会重复收入最终结果列表。
 
-完成顺序由执行进度决定，返回列表仍与输入对应。如果提交 B 前的预处理失败，A 已提交的请求会进入取消清理流程，本次调用向用户抛出异常。
-
-## 5. 设计原因与自测
-
-批量归一化减少后续函数对单条与多条输入的重复判断；逐条渲染并提交减少等待整批预处理的要求；请求 ID 将乱序完成与有序返回连接起来；异常回收处理部分提交成功的情形。
-
-读完后应能解释：生成器在哪一步被消费？为什么共享参数会被设为 `FINAL_ONLY`？本轮没有 `RequestOutput` 时为什么仍需继续循环？
+</details>
 
 [章节目录](../README.md) · [上一篇：LLM 与初始化](01-LLM-and-Initialization.md) · [下一篇：Renderer 与输入表示](03-Renderer-and-EngineInput.md)

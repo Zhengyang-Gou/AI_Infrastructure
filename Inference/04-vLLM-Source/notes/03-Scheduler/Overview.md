@@ -53,11 +53,11 @@ Scheduler
 
 `schedule()` 用 token 进度统一描述工作。源码中仍有 `is_prefill_chunk` 等阶段判断，但普通 Prefill、Chunked Prefill 和 Decode 共用这套计算需求与预算框架。
 
-| 字段 | 含义 |
-| --- | --- |
-| Request.num_prompt_tokens | 输入 Prompt 的 token 数 |
-| Request.num_tokens | 已知的 Prompt 与正式输出 token 总数 |
-| Request.num_computed_tokens | 调度侧已推进的 token 位置，可能包含在途工作 |
+| 字段                                   | 含义                          |
+| ------------------------------------ | --------------------------- |
+| Request.num_prompt_tokens            | 输入 Prompt 的 token 数         |
+| Request.num_tokens                   | 已知的 Prompt 与正式输出 token 总数   |
+| Request.num_computed_tokens          | 调度侧已推进的 token 位置，可能包含在途工作   |
 | SchedulerOutput.num_scheduled_tokens | request_id 到本轮计算 token 数的映射 |
 
 先忽略推测 token、异步占位与缓存命中，运行请求的需求可以写成下面的**公式示意**：
@@ -101,13 +101,13 @@ Scheduler 按 `running` 列表顺序访问请求，计算进度差，应用分�
 
 本地源码用 `max_num_scheduled_tokens` 初始化预算；配置未单独指定时，回退到 `max_num_batched_tokens`。因此阅读这份源码时，要沿实际字段追踪，不能始终将两个配置视为完全相同。
 
-| 约束 | 限制什么 |
-| --- | --- |
-| max_num_scheduled_tokens | 一次 schedule 可安排的 token 总数；默认回退到 max_num_batched_tokens |
-| max_num_seqs | 可接纳的运行请求数量，映射为 max_num_running_reqs；流式输入另有名额统计 |
-| max_model_len | 单请求的总长度边界，生成路径还需为采样位置留出空间 |
-| long_prefill_token_threshold | 正值时，在需求超过阈值的相应分支限制本轮计算量；0 关闭该上限 |
-| KVCacheManager.allocate_slots 的结果 | 需要的 KV 存储是否能够安排；有 token 预算仍可能分配失败 |
+| 约束                                | 限制什么                                                   |
+| --------------------------------- | ------------------------------------------------------ |
+| max_num_scheduled_tokens          | 一次 schedule 可安排的 token 总数；默认回退到 max_num_batched_tokens |
+| max_num_seqs                      | 可接纳的运行请求数量，映射为 max_num_running_reqs；流式输入另有名额统计         |
+| max_model_len                     | 单请求的总长度边界，生成路径还需为采样位置留出空间                              |
+| long_prefill_token_threshold      | 正值时，在需求超过阈值的相应分支限制本轮计算量；0 关闭该上限                        |
+| KVCacheManager.allocate_slots 的结果 | 需要的 KV 存储是否能够安排；有 token 预算仍可能分配失败                      |
 
 运行请求本轮需求为 0 时可以跳过继续访问后面的请求。预算耗尽时，本轮停止继续分配；未入选的请求仍可能保留 RUNNING 状态。
 
@@ -150,11 +150,9 @@ Scheduler 按 `running` 列表顺序访问请求，计算进度差，应用分�
 | finished_req_ids | 通知执行侧清理此前已结束请求的缓存状态 |
 | scheduled_spec_decode_tokens、scheduled_encoder_inputs 等 | 支持推测解码、多模态等附加工作 |
 
-这里的「cached request」指执行侧已经保存请求状态，不能据此判断该请求命中了 Prefix Cache。恢复请求如何包装还取决于 Model Runner 版本：本笔记固定的 Model Runner 路线通过 cached 数据传递恢复信息；其他 Runner 的差异不在此展开。
+这里的「cached request」指执行侧已经保存请求状态，不能据此判断该请求命中了 Prefix Cache；本主线固定的 Model Runner 路线通过 cached 数据传递恢复信息。
 
-`schedule()` 先用原始执行起点构造计划，再调用 `_update_after_schedule()`：增加 Request 的 `num_computed_tokens` 与 `num_in_flight_tokens`，并更新是否仍处于 Prefill 分块的标记。因此 **schedule 已经改变请求状态**，并非只返回一份计划。
-
-该字段记录调度侧安排到哪里；增加时不表示对应 GPU 工作已经完成。本章只跟踪单批在途的推进与结果结算，优化路径的额外修正规则归 09。
+`schedule()` 先用原始执行起点构造计划，再调用 `_update_after_schedule()`：增加 Request 的 `num_computed_tokens` 与 `num_in_flight_tokens`，并更新是否仍处于 Prefill 分块的标记。因此 **schedule 已经改变请求状态**，并非只返回一份计划；该字段记录调度侧排程位置，增加时不表示对应 GPU 工作已完成。
 
 ## 6. 用三条请求走完四轮
 
@@ -220,23 +218,24 @@ RUNNING
 
 外部取消通过 `finish_requests()` 进入清理。若模型执行期间已经取消请求，更新结果时会跳过不存在或已结束的请求；完成 ID 还会通过后续 SchedulerOutput 通知执行侧清理其保存的状态。
 
-## 9. 本章停止的位置
+## 9. 调度器的核心性能取舍
 
-本章使用 KVCacheManager 的接口结果，不进入前缀匹配、块池或引用计数。模型结果按约定已经给出正式 token，本章不推导 logits、采样或推测验证。
+1. **Chunked Prefill + 统一 `token_budget`**：将 Compute-bound 的长 Prompt 切片混入 Memory-bound 的 Decode 批次，在同一轮权重访存下提升 GPU 算术强度，同时借助 `long_prefill_token_threshold` 避免单条长请求拉高并发 Decode 的 TPOT 尾延迟。
+2. **先 RUNNING 后 WAITING + 抢占当轮禁入新请求**：优先让已占显存的请求尽快跑完归还整批 KV 块，避免大量半成品滞留；一旦本轮发生抢占即跳过 WAITING 接纳，并辅以 `scheduler_reserve_full_isl` 与 `watermark` 杜绝显存抖动与抢占活锁。
+3. **重算（Recompute）抢占取代 CPU Swap**：PCIe 带宽远低于 HBM，释放块引用后借 Prefix Caching 与混批重算在综合吞吐与系统复杂度上全面优于主机内存换入换出。
+4. **增量执行契约 + 搭车清理**：`NewRequestData` 首次全量建档、`CachedRequestData` 后续仅传增量块与进度，把常态每步通信降至 $O(1)$；退场 ID 攒入 `finished_req_ids` 随下一轮计划批量清理 Worker，零额外同步 RPC。
 
-实际配置必须选择基础 Scheduler。AsyncScheduler、输出占位与多批在途的实现统一归 09，不在本章延伸。
+## 10. 篇目导航与自测
 
-## 10. 回到源码的阅读路线与自测
+按顺序进入五篇正文：[01 Request 与队列](Core-Modules/01-Request-and-Queues.md) → [02 预算与 RUNNING 调度](Core-Modules/02-Token-Budget-and-Running-Schedule.md) → [03 WAITING 接纳与连续批处理](Core-Modules/03-Waiting-Admission-and-Continuous-Batching.md) → [04 KV 约束与抢占恢复](Core-Modules/04-KV-Constraints-and-Preemption.md) → [05 结果更新与请求退场](Core-Modules/05-Result-and-Completion.md)。
 
-下表路径相对于 `04-vLLM-Source/vllm/`；行号对应本地快照，用于定位阅读起点。
-
-| 顺序 | 文件与起点 | 重点问题 |
+| 顺序 | 核心源码起点（相对 `04-vLLM-Source/vllm/`） | 重点问题 |
 | --- | --- | --- |
-| 01 | [scheduler.py](../../vllm/vllm/v1/core/sched/scheduler.py) · Scheduler.__init__（L70）；[request.py](../../vllm/vllm/v1/request.py) · Request（L59）；[配置](../../vllm/vllm/config/scheduler.py) · SchedulerConfig（L26） | 调度器拥有哪些对象？配置怎样变成实际约束？ |
-| 02 | scheduler.py · schedule（L439），先读 RUNNING 循环（L483 起） | 如何算进度差、裁剪计算量、申请缓存并扣减预算？ |
-| 03 | scheduler.py · WAITING 路线（L683 起）、_select_waiting_queue_for_scheduling（L2064）；[request_queue.py](../../vllm/vllm/v1/core/sched/request_queue.py) | 新请求何时接纳？何时跳过，何时停止？ |
-| 04 | scheduler.py · _preempt_request（L1274）；[kv_cache_manager.py](../../vllm/vllm/v1/core/kv_cache_manager.py) · get_computed_blocks（L229）、allocate_slots（L344） | 命中如何变成进度？分配失败如何触发抢占或等待？ |
-| 05 | [output.py](../../vllm/vllm/v1/core/sched/output.py) · SchedulerOutput（L193）；scheduler.py · _update_after_schedule（L1317）、update_from_output（L1670）、_update_request_with_output（L2094）、finish_requests（L2237）；[utils.py](../../vllm/vllm/v1/core/sched/utils.py) · check_stop | 计划保存什么？哪些状态在执行前推进，哪些在结果返回后更新？ |
+| 01 | [scheduler.py](../../vllm/vllm/v1/core/sched/scheduler.py) · `__init__`（L70）、`add_request`（L2213）；[request.py](../../vllm/vllm/v1/request.py) · `Request`（L59） | 双索引与完整 token 历史如何服务高频调度与回查？ |
+| 02 | scheduler.py · `schedule` RUNNING 路线（L483 起）、`_update_after_schedule`（L1317）；[配置](../../vllm/vllm/config/scheduler.py) | 如何用统一进度差裁剪预算并混排 Prefill 与 Decode？ |
+| 03 | scheduler.py · WAITING 路线（L683 起）、`_select_waiting_queue_for_scheduling`（L2064）；[request_queue.py](../../vllm/vllm/v1/core/sched/request_queue.py)；[output.py](../../vllm/vllm/v1/core/sched/output.py) | 双等待队列、策略队列与增量交接协议如何支撑连续批处理？ |
+| 04 | scheduler.py · 抢占循环（L577 起）、`_preempt_request`（L1274）；[kv_cache_manager.py](../../vllm/vllm/v1/core/kv_cache_manager.py) · `allocate_slots`（L344） | KV 不足时两路径为何不对称处理，重算如何恢复？ |
+| 05 | scheduler.py · `update_from_output`（L1670）、`_update_request_with_output`（L2094）、`finish_requests`（L2237）；[utils.py](../../vllm/vllm/v1/core/sched/utils.py) · `check_stop` | 逐 token 判停、搭车清理与延迟释放如何协同收尾？ |
 
 回看时尝试回答：
 
@@ -246,6 +245,18 @@ RUNNING
 - 被抢占请求保留了输出 token，为什么仍可能需要重算？
 - `scheduled_cached_reqs` 是否意味着命中了前缀缓存？
 - 为什么 `num_computed_tokens` 增加后，还不能直接认定对应 GPU 计算已完成？
+
+<details>
+<summary>参考答案</summary>
+
+1. **生命周期状态与计算阶段正交**：启用 Chunked Prefill 后，请求首次被接纳并获得运行名额即进入 `self.running` 并标为 `RUNNING`，即便本轮只算完第一个 Prompt 分块，后续仍以 `RUNNING` 状态继续完成剩余 Prefill 分块。
+2. **受多重并行门槛共同制约**：即使 `token_budget > 0`，只要出现以下任一情况，新请求依然进不来——本轮发生过抢占（直接跳过 WAITING）、运行名额已达 `max_num_running_reqs`、关闭 Chunked Prefill 时需求大于剩余预算、KV `allocate_slots()` 分配失败（含 `watermark` 或 `scheduler_reserve_full_isl` 未满足）、或自身受语法/远端 KV/`max_loras` 阻塞。
+3. **A 仍在第 3 轮完成 Prefill，但 C 的加入从第 3 轮推迟到第 4 轮**：预算改为 3 后，第 1 轮排 B(2)+A(1)，第 2 轮排 B(1, 完成退场)+A(2, 累计 3/6)；第 3 轮 B 虽已腾出名额，但 A 剩余的 3 个 Prompt token 恰好吃光全部预算 3，剩余预算归零导致 C 无法在第 3 轮加入，只能顺延到第 4 轮（排 A 1 Decode + C 2 Prompt）才被接纳。
+4. **抢占释放了 GPU KV 块，只保留了 token ID 历史**：`_preempt_request()` 归还物理 KV 块并将 `num_computed_tokens` 归零；若恢复接纳前这些块已被其他请求覆写淘汰，就必须用保留的完整 `_all_token_ids`（含已生成输出 token）重算缺失部分的 KV 状态。
+5. **不意味着**：`scheduled_cached_reqs` 的 “cached” 指 Worker 进程已缓存该请求的元信息（Prompt、参数等），后续只需传增量块和进度；与是否命中 Prefix Cache 无关。
+6. **它在调度提交前即乐观推进**：`_update_after_schedule()` 在 GPU 尚未执行完（甚至尚未开始执行）时就把 `num_computed_tokens` 与 `num_in_flight_tokens` 加上了本轮计划量；真正落盘结算要等到模型结果返回 `update_from_output()` 并扣减 `num_in_flight_tokens`。
+
+</details>
 
 能将这些问题连接到同一轮的队列、预算、缓存和输出变化，就可以进入下一章，追踪调度依赖的 KV 块如何真正分配、复用与回收。
 

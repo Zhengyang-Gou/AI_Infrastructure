@@ -1,0 +1,66 @@
+filters:
+  and:
+    - file.ext == "md"
+    - file.name != "README"
+    - or:
+        - file.inFolder("01-Foundations")
+        - file.inFolder("02-LLM-and-GPU-Systems")
+        - file.inFolder("03-Inference-Engines")
+        - file.inFolder("04-Distributed-and-Networking")
+properties:
+  note.done:
+    displayName: 已完成
+  file.name:
+    displayName: 笔记
+  note.module:
+    displayName: 模块
+  note.submodule:
+    displayName: 子模块
+  note.topic:
+    displayName: 专题
+views:
+  - type: table
+    name: 全部进度
+    groupBy:
+      property: module
+      direction: ASC
+    order:
+      - done
+      - file.name
+      - submodule
+      - topic
+    sort:
+      - property: submodule
+        direction: ASC
+    summaries:
+      done: Checked
+  - type: table
+    name: 待学习
+    filters:
+      and:
+        - note.done == false
+    groupBy:
+      property: module
+      direction: ASC
+    order:
+      - done
+      - file.name
+      - submodule
+      - topic
+    summaries:
+      done: Unchecked
+  - type: table
+    name: 已完成
+    filters:
+      and:
+        - note.done == true
+    groupBy:
+      property: module
+      direction: ASC
+    order:
+      - done
+      - file.name
+      - submodule
+      - topic
+    summaries:
+      done: Checked

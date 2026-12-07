@@ -4,69 +4,58 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-A learning-oriented repository for understanding the systems behind modern AI workloads—from Transformer fundamentals and GPU execution to distributed training and high-performance LLM inference.
+A structured learning repository focused on **LLM Inference Engines** and **Distributed Compute–Network Systems**—spanning systems foundations, GPU execution, inference engine internals, and multi-node serving.
 
-The repository combines conceptual notes, paper walkthroughs, small experiments, and source-code studies. The in-depth notes use Chinese; this page and the Chinese homepage provide bilingual project navigation.
+In-depth notes are written in Chinese and organized into atomic topic files. This page and [README.zh-CN.md](README.zh-CN.md) provide bilingual navigation, while [ai_infra.md](ai_infra.md) holds the full project architecture & directory map and [PROGRESS.md](PROGRESS.md) tracks Obsidian reading progress.
 
-## Learning Map
+## Directory Layout
 
 ```text
-Transformer foundations
-        │
-        ├── GPU & CUDA fundamentals
-        ├── Distributed training
-        │     ├── Data and model parallelism
-        │     ├── Pipeline parallelism / PipeDream
-        │     ├── Megatron-LM
-        │     └── ZeRO
-        └── LLM inference
-              ├── 01 Basics → 02 Mini engine → 03 Core mechanisms
-              ├── 04 vLLM source → 05 Benchmark / Profiling
-              ├── 06 GPU architecture → 07 Triton → 08 CUDA
-              └── 09 Engine × Kernel portfolio
+AI_Infrastructure/
+├── 01-Foundations/                  # Python/C++ runtime, infra coding, OS & Linux/Docker
+│   ├── 01-python-and-cpp/
+│   ├── 02-infra-coding/
+│   └── 03-os-and-env/
+├── 02-LLM-and-GPU-Systems/          # LLM math, GPU/CUDA runtime, kernels/quant, profiling
+│   ├── 01-llm-basics/
+│   ├── 02-gpu-and-runtime/
+│   ├── 03-kernels-and-quant/
+│   └── 04-profiling-and-benchmark/
+├── 03-Inference-Engines/            # Core scheduling/KV mechanisms, vLLM V1 source
+│   ├── core-mechanisms/
+│   └── vllm-v1/
+├── 04-Distributed-and-Networking/   # Parallelism, NCCL/DeepEP, RDMA, PD disaggregation (planned)
+├── 05-Labs/                         # Runnable implementations, benchmarks, and experiments
+├── repos/                           # Vendored source snapshots for reading (nano-vllm, vllm)
+├── ai_infra.md                      # Project architecture & complete directory/file map
+├── PROGRESS.md                      # Obsidian study progress dashboard (with PROGRESS.base)
+├── README.md
+└── README.zh-CN.md
 ```
 
-## Repository Guide
+## Module Guide
 
-| Track | Topics | Start here |
+| Module | Scope | Entry |
 | --- | --- | --- |
-| Transformers | A minimal GPT training implementation and notebook | [`Transformers/miniGPT`](Transformers/miniGPT) |
-| CUDA | GPU architecture, execution model, memory hierarchy, and performance fundamentals | [`Inference/06-GPU-Architecture/`](Inference/06-GPU-Architecture/) |
-| Distributed Training | Parallelism fundamentals, Megatron-LM, PipeDream, and ZeRO | [`Distributed_Training/Phase1/Introduction.md`](Distributed_Training/Phase1/Introduction.md) |
-| Inference | The inference lifecycle, attention optimization, and inference-engine internals | [`Inference/Roadmap.md`](Inference/Roadmap.md) |
+| [01 · Foundations](01-Foundations/README.md) | Python `asyncio`/IPC, modern C++ & concurrency, `pybind11`, infra data structures (LRU/LFU, Radix Tree, queues, rate limiters, memory pools), Linux/NUMA/zero-copy/Docker (37 notes) | [01-Foundations/README.md](01-Foundations/README.md) |
+| [02 · LLM & GPU Systems](02-LLM-and-GPU-Systems/README.md) | Transformer/RoPE/MLA/MoE, Roofline & memory math, GPU architecture, CUDA Stream/Graph, FlashAttention/PagedAttention/Triton, quantization, speculative decoding, profiling & benchmarking (33 notes) | [02-LLM-and-GPU-Systems/README.md](02-LLM-and-GPU-Systems/README.md) |
+| [03 · Inference Engines](03-Inference-Engines/README.md) | [Core Mechanisms](03-Inference-Engines/core-mechanisms/README.md) (5 notes) → [vLLM V1 Source](03-Inference-Engines/vllm-v1/README.md) (36 notes) | [03-Inference-Engines/README.md](03-Inference-Engines/README.md) |
+| [04 · Distributed & Networking](04-Distributed-and-Networking/README.md) | TP/DP/PP/EP, NCCL & DeepEP, RDMA/RoCEv2, PD disaggregation, KV transfer & cluster routing (planned) | [04-Distributed-and-Networking/README.md](04-Distributed-and-Networking/README.md) |
+| [05 · Labs](05-Labs/README.md) | Compilable infra coding labs, lightweight Triton/CUDA experiments, and serving benchmarks | [05-Labs/README.md](05-Labs/README.md) |
 
-## Inference Roadmap
+## Source Snapshots (`repos/`)
 
-Follow nine stages, from inference fundamentals and a minimal engine to GPU programming and engine–kernel integration.
+- [`repos/nano-vllm/`](repos/nano-vllm/) — Minimal inference engine source snapshot for quick reference.
+- [`repos/vllm/`](repos/vllm/) — vLLM V1 source snapshot referenced by [`03-Inference-Engines/vllm-v1/`](03-Inference-Engines/vllm-v1/README.md).
 
-1. [LLM Inference Basics](Inference/01-LLM-Inference-Basics/README.md)
-2. [Mini Inference Engine](Inference/02-Mini-Inference-Engine/)
-3. [Engine Core Mechanisms](Inference/03-Engine-Core-Mechanisms/)
-4. [vLLM Source](Inference/04-vLLM-Source/)
-5. [Benchmark / Profiling](Inference/05-Benchmark-and-Profiling/)
-6. [GPU Architecture](Inference/06-GPU-Architecture/)
-7. [Triton](Inference/07-Triton/)
-8. [CUDA](Inference/08-CUDA/)
-9. [Engine × Kernel](Inference/09-Engine-Kernel-Integration/)
-
-See the [full roadmap and schedule](Inference/Roadmap.md) for topics, goals, and connections between stages.
+Treat vendored snapshots under `repos/` as reading references paired with the notes; consult upstream documentation before deploying or upgrading.
 
 ## How to Use This Repository
 
-- Follow inference stages 01–09 in order for a structured curriculum.
-- Use the links in each note to move between concepts, code paths, and related papers.
-- Treat vendored projects and source snapshots as reading material tied to the notes; check their upstream documentation before running or deploying them.
-- Run experiments in an isolated Python environment and keep model weights, checkpoints, logs, and generated outputs outside version control.
-
-For the miniGPT exercise:
-
-```bash
-cd Transformers/miniGPT
-python train.py
-```
-
-Requirements vary by track. Python, PyTorch, CUDA, and multi-GPU dependencies should be installed according to the experiment you plan to run and your local hardware.
+- Start from [ai_infra.md](ai_infra.md) for the complete architecture and file map, then follow modules `01` → `04` in order.
+- Open the repository as an Obsidian vault and use [PROGRESS.md](PROGRESS.md) (`PROGRESS.base`) to track completion via each note's `done` frontmatter property.
+- Run experiments in isolated Python/C++ environments under `05-Labs/` and keep model weights, checkpoints, logs, and build artifacts out of version control.
 
 ## Acknowledgements
 
-The repository studies ideas and implementations from projects and papers including PyTorch, CUDA, Megatron-LM, PipeDream, ZeRO, nano-vLLM, and vLLM. Their respective upstream repositories and publications remain the authoritative sources.
+This repository studies designs and implementations from open-source projects and papers including PyTorch, CUDA, Triton, FlashAttention, nano-vLLM, vLLM, SGLang, DeepEP, Mooncake, and NIXL. Their upstream repositories and original papers remain the authoritative sources.

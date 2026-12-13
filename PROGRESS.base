@@ -4,9 +4,11 @@ filters:
     - file.name != "README"
     - or:
         - file.inFolder("01-Foundations")
-        - file.inFolder("02-LLM-and-GPU-Systems")
-        - file.inFolder("03-Inference-Engines")
-        - file.inFolder("04-Distributed-and-Networking")
+        - file.inFolder("02-LLM-and-Hardware")
+        - file.inFolder("03-Kernels-and-Optimization")
+        - file.inFolder("04-Inference-Engines")
+        - file.inFolder("05-Distributed-and-PD-Serving")
+        - file.inFolder("06-Profiling-and-Benchmarking")
 properties:
   note.done:
     displayName: 已完成

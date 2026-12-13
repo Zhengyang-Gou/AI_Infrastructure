@@ -18,10 +18,16 @@ done: false
 不同零拷贝技术按场景逐步消减 CPU 参与：
 
 ```text
-1. 传统 read+write:  磁盘 ─DMA─▶ 内核PageCache ─CPU─▶ 用户空间 ─CPU─▶ Socket缓冲 ─DMA─▶ 网卡
-2. mmap + write:     磁盘 ─DMA─▶ 内核PageCache (用户态直接虚拟映射，省1次CPU拷贝) ─▶ Socket ─▶ 网卡
-3. sendfile (SG):    磁盘 ─DMA─▶ 内核PageCache ─────────DMA直达(仅传描述符)─────────▶ 网卡 (0次CPU拷贝)
-4. GPUDirect RDMA:   GPU HBM ──────────────────────PCIe/NIC DMA直达──────────────────▶ 远端 GPU HBM
+1. 传统 read+write (4次切换, 2 DMA + 2 CPU):
+   磁盘 ─DMA─▶ 内核PageCache ─CPU─▶ 用户缓冲 ─CPU─▶ 内核Socket缓冲 ─DMA─▶ 网卡
+2. mmap + write    (4次切换, 2 DMA + 1 CPU):
+   磁盘 ─DMA─▶ 内核PageCache (与用户态共享虚拟映射，省1次CPU拷贝) ─CPU─▶ Socket缓冲 ─DMA─▶ 网卡
+3. sendfile (SG)   (2次切换, 2 DMA + 0 CPU):
+   磁盘 ─DMA─▶ 内核PageCache ─────────DMA直达(仅传描述符)─────────▶ 网卡 (0次CPU拷贝!)
+4. 普通 RDMA (绕不开 Host):
+   GPU HBM ─PCIe D2H─▶ Host DRAM (Pinned) ─PCIe─▶ RDMA 网卡 ──▶ 远端 (吃双倍 PCIe 与主机内存带宽!)
+5. GPUDirect RDMA (GDR, 终极零拷贝):
+   GPU HBM ─────────────── PCIe Switch 直达 RDMA 网卡 ───────────────▶ 远端 GPU HBM
 ```
 
 - **`mmap`**：把文件直接映射到进程虚拟地址空间，按需缺页加载。大模型加载 `safetensors` 权重时广泛使用，省去用户态整份缓冲拷贝并支持多进程共享只读页。
